@@ -1,0 +1,61 @@
+{
+  "manifest_version": 3,
+  "name": "Qprompter: Queue, Automate, Avoid Headaches",
+  "version": "1.3.0",
+  "minimum_chrome_version": "116",
+  "description": "Queue your prompts and automate AI chat workflows with smart delays.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "activeTab",
+    "scripting",
+    "alarms",
+    "notifications",
+    "webRequest",
+    "offscreen",
+    "sidePanel"
+  ],
+  "host_permissions": [
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://claude.ai/*",
+    "https://gemini.google.com/*",
+    "https://bard.google.com/*",
+    "https://copilot.microsoft.com/*",
+    "https://www.bing.com/*",
+    "https://poe.com/*",
+    "https://character.ai/*",
+    "https://grok.com/*",
+    "https://perplexity.ai/*",
+    "https://deepseek.com/*",
+    "https://mistral.ai/*"
+  ],
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "open_side_panel": {
+      "suggested_key": {
+        "default": "Ctrl+Q",
+        "mac": "MacCtrl+Q"
+      },
+      "description": "Open the Qprompter Side Panel"
+    }
+  }
+}

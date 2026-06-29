@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Qprompter Studio</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+
+<body class="theme-dark">
+  <div class="app-container">
+    <div id="background-runner-indicator" class="background-runner-indicator idle" hidden>
+      <span class="runner-dot" aria-hidden="true"></span>
+      <span id="background-runner-text">Idle</span>
+    </div>
+
+    <nav class="tab-scroller" aria-label="Popup sections">
+      <!-- QUEUE: list icon — represents a stack of ordered prompt items -->
+      <button class="tab-trigger active" type="button" data-tab="queue" aria-controls="pane-queue" aria-selected="true">
+        <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2"
+          fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="8" y1="6" x2="21" y2="6"></line>
+          <line x1="8" y1="12" x2="21" y2="12"></line>
+          <line x1="8" y1="18" x2="21" y2="18"></line>
+          <line x1="3" y1="6" x2="3.01" y2="6"></line>
+          <line x1="3" y1="12" x2="3.01" y2="12"></line>
+          <line x1="3" y1="18" x2="3.01" y2="18"></line>
+        </svg>
+        <span>Queue</span>
+      </button>
+      <!-- IMAGE: image/photo icon — represents visual/generative image prompts -->
+      <button class="tab-trigger" type="button" data-tab="image" aria-controls="pane-image" aria-selected="false">
+        <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2"
+          fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+          <circle cx="8.5" cy="8.5" r="1.5"></circle>
+          <polyline points="21 15 16 10 5 21"></polyline>
+        </svg>
+        <span>Image</span>
+      </button>
+      <!-- LIBRARY: bookmark icon — represents saved/stored prompt templates -->
+      <button class="tab-trigger" type="button" data-tab="library" aria-controls="pane-library" aria-selected="false">
+        <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2"
+          fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+        </svg>
+        <span>Library</span>
+      </button>
+      <!-- HISTORY: clock icon — represents past/completed prompt runs -->
+      <button class="tab-trigger" type="button" data-tab="history" aria-controls="pane-history" aria-selected="false">
+        <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2"
+          fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"></circle>
+          <polyline points="12 6 12 12 16 14"></polyline>
+        </svg>
+        <span>History</span>
+      </button>
+    </nav>
+
+    <main class="pane-viewport">
+      <section id="pane-queue" class="tab-pane active scrollable-pane" aria-labelledby="queue-header-txt">
+        <div class="action-dock">
+          <button id="btn-start" class="btn queue-control-btn queue-control-start" type="button" data-action="start">
+            <span class="queue-action-symbol" aria-hidden="true">&#9654;</span>
+            <span class="btn-label">Start</span>
+          </button>
+          <button id="btn-pause" class="btn queue-control-btn queue-control-pause" type="button" data-action="pause"
+            disabled>
+            <span class="queue-action-symbol" aria-hidden="true">&#9208;</span>
+            <span class="btn-label">Pause</span>
+          </button>
+          <button id="btn-stop" class="btn queue-control-btn queue-control-stop" type="button" data-action="stop"
+            disabled>
+            <span class="queue-action-symbol" aria-hidden="true">&#9209;</span>
+            <span class="btn-label">Stop</span>
+          </button>
+          <button id="btn-clear" class="btn btn-ghost" type="button" data-action="clear-queue">
+            <span class="btn-label">Clear</span>
+          </button>
+        </div>
+
+        <div class="prompt-composer">
+          <label class="sr-only" for="inp-new-prompt">New prompt</label>
+          <textarea id="inp-new-prompt" placeholder="Write the next prompt to send automatically..."></textarea>
+          <div class="composer-toolbar">
+            <div class="form-group inline-field">
+              <label for="inp-delay-val">Gap</label>
+              <input type="number" id="inp-delay-val" value="30" min="30" class="inp-small">
+              <label class="sr-only" for="inp-delay-unit">Gap unit</label>
+              <select id="inp-delay-unit" class="inp-small inp-unit">
+                <option value="seconds" selected>sec</option>
+                <option value="minutes">min</option>
+              </select>
+            </div>
+            <label class="checkbox-group timer-toggle" id="use-default-timer-wrap" for="inp-use-default-timer"
+              title="Set a timer in Settings first.">
+              <input type="checkbox" id="inp-use-default-timer">
+              <span>Use Default Timer</span>
+              <small id="default-timer-hint" class="timer-hint" hidden>Set a timer in Settings first.</small>
+            </label>
+            <label class="checkbox-group" for="inp-image-mode">
+              <input type="checkbox" id="inp-image-mode">
+              <span>Image Mode</span>
+            </label>
+            <button id="btn-append-queue" class="btn btn-accent btn-small" type="button" data-action="add-prompt">
+              <span class="btn-label">Add</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="quick-import-bar">
+          <span>Import text prompts, one per non-empty line.</span>
+          <label class="file-label" for="inp-file-import">
+            Choose .txt
+            <input class="file-input" type="file" id="inp-file-import" accept=".txt">
+          </label>
+        </div>
+
+        <div class="execution-note" role="note">
+          <div class="note-icon">
+            <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="12" y1="16" x2="12" y2="12"></line>
+              <line x1="12" y1="8" x2="12.01" y2="8"></line>
+            </svg>
+          </div>
+          <div class="note-content">
+            <div class="note-title">First Prompt Runs Immediately</div>
+            <div class="note-desc">Subsequent prompts execute automatically after their set delay timers.</div>
+          </div>
+        </div>
+
+        <div class="list-head">
+          <h2 id="queue-header-txt">Queue (0 Remaining)</h2>
+          <div class="list-head-actions">
+            <span id="countdown-timer" class="timer-tag" hidden>Next Prompt: 00s</span>
+            <button id="btn-import-txt" class="btn-icon" type="button" data-action="open-import"
+              title="Import prompts from .txt file" aria-label="Import prompts">
+              <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none"
+                aria-hidden="true">
+                <path d="M12 5v14M5 12h14"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="queue-scrollbox" class="scrollbox-list flex-1" data-list="queue"></div>
+      </section>
+
+      <section id="pane-image" class="tab-pane scrollable-pane" aria-labelledby="image-title">
+        <div class="pane-headline">
+          <h2 id="image-title">Creative Image Builder</h2>
+          <p>Choose a preset, add custom detail, and queue it as an image prompt.</p>
+        </div>
+
+        <div class="settings-card compact">
+          <label class="setting-row inline-toggle" for="inp-img-waiter">
+            <span class="setting-desc">
+              <strong>Smart Response Waiter</strong>
+              <small>Recommended for image generation delays.</small>
+            </span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="inp-img-waiter">
+              <span></span>
+            </span>
+          </label>
+          <div class="info-panel" role="note">
+            <div class="info-icon">
+              <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+              </svg>
+            </div>
+            <div class="info-content">
+              <div class="info-title">Image Mode Active</div>
+              <div class="info-desc">Opening this tab reformats pending prompts for automatic image generation.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="category-preset-wrapper">
+          <label>Inspiration presets</label>
+          <div class="inspiration-chips" id="insp-chips">
+            <button class="chip" type="button"
+              data-text="Product photography of premium designer sunglasses, dramatic side lighting, sharp details, 8k resolution">Product
+              Shot</button>
+            <button class="chip" type="button"
+              data-text="Cyberpunk cityscape, neon lights, rainy hyper-detailed street, cinematic focal, unreal render">Cinematic
+              Scene</button>
+            <button class="chip" type="button"
+              data-text="A high-end luxury fashion editorial advertisement, minimal layout, pastel backdrop, soft shadows">Fashion
+              Brand</button>
+            <button class="chip" type="button"
+              data-text="Symmetrical geometric vector logo, flat tech aesthetic, black backdrop, minimalist line work">Logo
+              Concept</button>
+            <button class="chip" type="button"
+              data-text="3D render of a cozy desk with glowing hologram screens and cybernetic plants, isometric view">3D
+              Render</button>
+            <button class="chip" type="button"
+              data-text="Vibrant anime movie poster featuring action characters, detailed sky outline, Studio Ghibli vibes">Anime
+              Poster</button>
+          </div>
+        </div>
+
+        <div class="prompt-composer">
+          <label class="sr-only" for="inp-img-text">Image prompt</label>
+          <textarea id="inp-img-text" placeholder="Write a custom image prompt or choose a preset above..."></textarea>
+          <button id="btn-add-img-queue" class="btn btn-accent btn-block" type="button" data-action="add-image-prompt">
+            <span class="btn-label">Queue as Image Prompt</span>
+          </button>
+        </div>
+
+        <div class="quick-import-bar">
+          <span>Bulk import image prompts, one per non-empty line.</span>
+          <label class="file-label" for="inp-img-file-import">
+            Import .txt
+            <input class="file-input" type="file" id="inp-img-file-import" accept=".txt">
+          </label>
+        </div>
+      </section>
+
+      <section id="pane-library" class="tab-pane" aria-labelledby="library-title">
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none"
+            aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <label class="sr-only" for="inp-search-lib">Search templates</label>
+          <input type="search" id="inp-search-lib" placeholder="Search templates...">
+        </div>
+        <div class="list-head">
+          <h2 id="library-title">Templates</h2>
+          <select id="marketplace-category-filter" class="marketplace-category-filter"
+            aria-label="Filter marketplace category">
+            <option value="all">All categories</option>
+          </select>
+        </div>
+        <div id="library-scrollbox" class="scrollbox-list" data-list="library"></div>
+      </section>
+
+      <section id="pane-history" class="tab-pane" aria-labelledby="history-title">
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none"
+            aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <label class="sr-only" for="inp-search-history">Search history</label>
+          <input type="search" id="inp-search-history" placeholder="Search history logs...">
+        </div>
+        <div class="list-head">
+          <h2 id="history-title">History</h2>
+          <button id="btn-purge-history" class="btn-text-danger" type="button" data-action="clear-history">
+            <span class="btn-label">Remove All</span>
+          </button>
+        </div>
+        <div id="history-scrollbox" class="scrollbox-list" data-list="history"></div>
+      </section>
+
+      <section id="pane-settings" class="tab-pane" aria-labelledby="settings-title">
+        <h2 id="settings-title">App Configuration</h2>
+        <div class="scrollbox-list flex-1 no-border" data-list="settings">
+          <div class="settings-card">
+            <div class="setting-row">
+              <div class="setting-desc">
+                <h3>Default Gap</h3>
+                <p>Standard cooldown between queued prompts.</p>
+              </div>
+              <div class="setting-action setting-delay">
+                <input type="number" id="set-default-delay" min="30" value="30" class="inp-small">
+                <span>sec</span>
+              </div>
+            </div>
+
+            <label class="setting-row" for="set-wait-response">
+              <span class="setting-desc">
+                <h3>Smart Response Waiter</h3>
+                <p>Pause the next dispatch until the AI response finishes.</p>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="set-wait-response">
+                <span></span>
+              </span>
+            </label>
+
+            <label class="setting-row" for="set-background">
+              <span class="setting-desc">
+                <h3>Run in Background</h3>
+                <p>Keep alarms reliable when the popup is closed.</p>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="set-background" checked>
+                <span></span>
+              </span>
+            </label>
+
+            <label class="setting-row" for="set-notifications">
+              <span class="setting-desc">
+                <h3>Desktop Alerts</h3>
+                <p>Show completion and warning notifications.</p>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="set-notifications" checked>
+                <span></span>
+              </span>
+            </label>
+
+            <label class="setting-row" for="set-scroll">
+              <span class="setting-desc">
+                <h3>Page Auto-Scroll</h3>
+                <p>Scroll the target page while prompts are inserted.</p>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="set-scroll" checked>
+                <span></span>
+              </span>
+            </label>
+
+            <label class="setting-row" for="set-retry">
+              <span class="setting-desc">
+                <h3>Retry On Fail</h3>
+                <p>Attempt to resend when target controls are temporarily blocked.</p>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="set-retry">
+                <span></span>
+              </span>
+            </label>
+
+            <label class="setting-row" for="set-clear-complete">
+              <span class="setting-desc">
+                <h3>Clear on Complete</h3>
+                <p>Empty the queue automatically after a complete run.</p>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="set-clear-complete">
+                <span></span>
+              </span>
+            </label>
+
+            <label class="setting-row" for="set-light-theme">
+              <span class="setting-desc">
+                <h3>Light Theme</h3>
+                <p>Toggle between light and dark interface appearance styles.</p>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="set-light-theme">
+                <span></span>
+              </span>
+            </label>
+          </div>
+
+          <div class="settings-card backup-restore-card">
+            <div class="setting-row block-row">
+              <div class="setting-desc">
+                <h3>Backup &amp; Restore</h3>
+                <p>Export or import your extension configurations and prompt queues.</p>
+              </div>
+              <div class="backup-actions">
+                <button id="btn-export-backup" class="btn btn-ghost btn-small" type="button">
+                  <span class="btn-label">Export Backup</span>
+                </button>
+                <label class="file-label btn btn-ghost btn-small" for="inp-import-backup">
+                  Import Backup
+                  <input class="file-input" type="file" id="inp-import-backup" accept=".json">
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <div class="footer-stat" id="task-completion-banner">Queue: <strong>0</strong> · <strong>0</strong> pending</div>
+      <span id="status-display" class="status-indicator idle">IDLE</span>
+      <button class="settings-toggle-btn" id="settings-toggle-btn" type="button" data-tab="settings" aria-controls="pane-settings" aria-selected="false" title="Settings" aria-label="Open settings">
+        <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2"
+          fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path
+            d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z">
+          </path>
+        </svg>
+      </button>
+      <div id="badge-mode-node" class="footer-badge">MV3 Active</div>
+    </footer>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <script src="sidepanel.js"></script>
+</body>
+
+</html>
