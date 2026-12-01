@@ -18,6 +18,18 @@ Qprompter turns these manual chat interfaces into automated execution pipelines.
 
 ---
 
+## Install from source
+
+1. Clone or download this repository. No build or dependency installation is required.
+2. Open `chrome://extensions` in Chrome 116 or newer and turn on **Developer mode**.
+3. Select **Load unpacked** and choose the folder containing `manifest.json`.
+4. Pin Qprompter from the Extensions menu. Open a supported chat tab, then click the Qprompter toolbar icon to open its side panel.
+
+If you edit the source, use **Reload** on the extension card before testing your changes.
+Run `node --test test/package.test.mjs` to check that the files Chrome needs are present in the checkout.
+
+---
+
 ## 🚀 Features
 
 ### 1. Interactive Queue Management
