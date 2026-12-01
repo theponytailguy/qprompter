@@ -24,9 +24,8 @@ import { ALL_PROMPTS, MARKETPLACE_VERSION } from './prompts-library.js';
  *     automatically cleared on Chrome restart (avoiding phantom locks).
  *
  *   Recovery — chrome.runtime.onStartup
- *     If Chrome restarts while the queue is RUNNING we detect the stale
- *     state on startup, reset any stuck items, and schedule an immediate
- *     alarm to resume processing.
+ *     If Chrome restarts, its old tab IDs are no longer valid. Recover
+ *     interrupted items and pause until the user selects a chat and resumes.
  */
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -43,6 +42,7 @@ const INJECTION_BACKOFF_DELAYS_MS = [500, 1500, 3000];
 const DISPATCH_TIMEOUT_MS = 15_000;
 const STUCK_ITEM_MS      = 300_000;    // 5 min — how long "running" may sit before reset
 const KEEPALIVE_PORT     = 'qprompter_keepalive';
+const RESTART_PAUSE_MESSAGE = 'Chrome restarted. Check your last chat, then open the intended chat and select Resume.';
 const DEV_MODE           = false;
 
 const queueState = {
@@ -67,6 +67,7 @@ let nextPromptTimeout = null;
 let cachedTargetTabId = null;
 let localIsNetworkStreaming = false;
 let activeRequestCount = 0;
+let startupRecovery = null;
 
 // ── Side Panel setup ───────────────────────────────────────────────────────
 //
@@ -486,38 +487,28 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 // ── Startup recovery ───────────────────────────────────────────────────────
-// Fires when Chrome itself restarts. Session storage is gone (lock cleared).
-// If we find a stale RUNNING status in local storage we heal the queue and
-// schedule a minimum-delay alarm to resume.
-chrome.runtime.onStartup.addListener(async () => {
-  console.log('[Qprompter] Chrome startup — checking for stale run state.');
+// Unlike a service worker wake, a full browser restart invalidates tab IDs.
+chrome.runtime.onStartup.addListener(() => {
+  startupRecovery = recoverAfterBrowserRestart().catch(error => {
+    console.error('[Qprompter] Startup recovery failed:', error);
+  });
+  return startupRecovery;
+});
+
+async function recoverAfterBrowserRestart() {
+  const data = await chrome.storage.local.get(['status', 'queueRunnerState']);
+  const status = data.status ||
+    (data.queueRunnerState?.isPaused ? 'PAUSED' : data.queueRunnerState?.isRunning ? 'RUNNING' : 'IDLE');
+
+  if (status === 'RUNNING' || status === 'PAUSED') {
+    await pauseAutomation({ clearTarget: true, lastError: RESTART_PAUSE_MESSAGE });
+  } else {
+    await chrome.storage.local.set({ currentTabId: null, isNetworkStreaming: false });
+    await restoreQueueRunnerState();
+  }
 
   await initMarketplace({ showBadge: true });
-  const data = await chrome.storage.local.get(['status', 'queue', 'queueRunnerState', 'settings']);
-
-  // Reset tab binding on browser restart as tab IDs will have regenerated
-  await chrome.storage.local.set({ currentTabId: null });
-
-  if (data.queueRunnerState?.isRunning || data.status === 'RUNNING' || data.status === 'PAUSED') {
-    // Heal any stuck "running" items from the previous session.
-    const queue = (data.queue || []).map(item =>
-      item.status === 'running' ? { ...item, status: 'pending' } : item
-    );
-    // Keep PAUSED as-is (user can resume manually); only auto-resume RUNNING.
-    if (data.status === 'RUNNING') {
-      await chrome.storage.local.set({ queue, nextPromptTime: null });
-      console.log('[Qprompter] Startup: was RUNNING — scheduling minimum-delay resume.');
-      if (data.settings?.enableBackgroundMode !== false) {
-        await startKeepAlive();
-      }
-      chrome.alarms.create(ALARM_NEXT, { delayInMinutes: MIN_ALARM_DELAY_SEC / 60 });
-    } else {
-      await chrome.storage.local.set({ queue });
-    }
-  }
-  await restoreQueueRunnerState();
-  updateBadge();
-});
+}
 
 // ── Keepalive port handler ─────────────────────────────────────────────────
 // Background-mode heartbeat. Durable prompt scheduling still uses ALARM_NEXT.
@@ -531,6 +522,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
 // ── Alarm dispatcher ───────────────────────────────────────────────────────
 chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (startupRecovery) await startupRecovery;
   console.log('[Qprompter] Alarm fired:', alarm.name);
 
   if (alarm.name === ALARM_NEXT) {
@@ -570,6 +562,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 // ── Message hub ────────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handle = async () => {
+    if (startupRecovery) await startupRecovery;
     switch (message.type || message.action) {
       case 'QUEUE_START':
       case 'START_QUEUE':   await startQueue(message.tabId);       return { status: 'started', state: sanitizeQueueRunnerState() };
@@ -692,7 +685,7 @@ async function startAutomation(tabId) {
 async function pauseAutomation(options = {}) {
   const data = await chrome.storage.local.get(['queue']);
   const queue = (data.queue || []).map(item =>
-    item.status === 'running' ? { ...item, status: 'pending' } : item
+    item.status === 'running' ? { ...item, status: 'pending', runningAt: undefined } : item
   );
   await clearAllAlarms();
   await setLock(false);
@@ -703,7 +696,9 @@ async function pauseAutomation(options = {}) {
   }
   await chrome.storage.local.set(updates);
   updateBadge();
-  await publishQueueState(options.clearTarget ? { targetTabId: null } : {});
+  const extra = options.clearTarget ? { targetTabId: null } : {};
+  if (options.lastError !== undefined) extra.lastError = options.lastError;
+  await publishQueueState(extra);
   // Stop background wakeups on pause; the SW may now naturally idle.
   await stopKeepAlive();
   console.log('[Qprompter] Automation paused.');
@@ -878,7 +873,7 @@ async function processNextPrompt() {
   await setLock(true);
 
   try {
-    const data = await chrome.storage.local.get(['status', 'queue', 'settings']);
+    const data = await chrome.storage.local.get(['status', 'queue', 'settings', 'currentTabId']);
     if (data.status !== 'RUNNING') {
       console.log('[Qprompter] Not RUNNING — aborting.');
       return;
@@ -910,10 +905,10 @@ async function processNextPrompt() {
     }
 
     const promptItem = queue[nextIndex];
-    const targetTab  = await getStoredTargetTab();
+    const targetTab  = data.currentTabId == null ? null : await getStoredTargetTab(data.currentTabId);
 
     if (!targetTab) {
-      if (data.settings?.pauseNoTab) {
+      if (data.currentTabId == null || data.settings?.pauseNoTab) {
         await pauseAutomation({ clearTarget: true });
         await publishQueueState({ targetTabId: null, lastError: 'The bound AI chat tab is no longer available.' });
         broadcastRuntimeMessage({ type: 'QUEUE_ERROR', message: 'The bound AI chat tab is no longer available. Open the desired AI tab and resume from that tab.' });

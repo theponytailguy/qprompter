@@ -43,6 +43,7 @@ let activeStatus = 'IDLE';
 let activeTab = 'queue';
 let activeTargetTabId = null;
 let activeTargetTabTitle = '';
+let activePauseMessage = '';
 let syncDebounce = null;
 let timerHandle = null;
 let toastHandle = null;
@@ -335,6 +336,7 @@ async function applyRunnerState(state) {
   else if (activeStatus === 'RUNNING' || activeStatus === 'PAUSED') activeStatus = 'IDLE';
   
   activeTargetTabId = state.targetTabId ?? null;
+  activePauseMessage = state.isPaused && activeTargetTabId == null ? state.lastError || '' : '';
   if (activeTargetTabId) {
     try {
       const tab = await chrome.tabs.get(activeTargetTabId);
@@ -370,7 +372,7 @@ function updateRunnerIndicator() {
     indicator.className = 'background-runner-indicator paused';
     text.textContent = activeTargetTabTitle
       ? `Queue paused on: ${activeTargetTabTitle}`
-      : 'Queue paused';
+      : activePauseMessage || 'Queue paused';
     return;
   }
   indicator.hidden = true;
