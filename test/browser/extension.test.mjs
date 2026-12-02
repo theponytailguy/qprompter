@@ -60,13 +60,16 @@ test('the unpacked extension loads and the side panel persists a queued prompt',
 
 test('a full browser restart preserves the queue and waits for a new chat', { timeout: 60_000 }, async () => {
   const profile = await mkdtemp(join(tmpdir(), 'qprompter-restart-'));
+  let extensionUrl;
   try {
     const first = await launchExtension(profile);
     try {
       const worker = await getBackground(first);
       const page = await first.newPage();
-      await page.goto(new URL('sidepanel.html', worker.url()).href);
+      extensionUrl = new URL('sidepanel.html', worker.url()).href;
+      await page.goto(extensionUrl);
       await page.getByRole('heading', { name: 'Your queue is empty' }).waitFor({ timeout: 7_000 });
+      assert.equal(await page.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'GET_STATE' })).status), 'ok');
       await worker.evaluate(async () => {
         const { settings } = await chrome.storage.local.get('settings');
         await chrome.storage.local.set({
@@ -90,18 +93,29 @@ test('a full browser restart preserves the queue and waits for a new chat', { ti
 
     const second = await launchExtension(profile);
     try {
-      const worker = await getBackground(second);
       const panel = await second.newPage();
-      await panel.goto(new URL('sidepanel.html', worker.url()).href);
-      await panel.getByText(/Chrome restarted.*select Resume/).waitFor({ timeout: 10_000 });
-      await panel.getByRole('button', { name: 'Resume' }).waitFor({ timeout: 5_000 });
+      await panel.goto(extensionUrl);
+      const response = await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'GET_STATE' }));
+      const worker = await getBackground(second);
+      assert.equal(new URL(worker.url()).host, new URL(extensionUrl).host);
 
       const state = await worker.evaluate(async () => ({
-        ...await chrome.storage.local.get(['status', 'queue', 'currentTabId', 'nextPromptTime', 'isNetworkStreaming']),
+        ...await chrome.storage.local.get(['status', 'queue', 'currentTabId', 'nextPromptTime', 'isNetworkStreaming', 'queueRunnerState']),
         alarms: (await chrome.alarms.getAll()).map(alarm => alarm.name)
       }));
-      assert.equal(state.status, 'PAUSED');
-      assert.equal(state.currentTabId, null);
+      const diagnostic = JSON.stringify({
+        responseStatus: response?.status,
+        responseError: response?.error,
+        status: state.status,
+        currentTabId: state.currentTabId,
+        items: state.queue?.map(item => [item.id, item.status]),
+        pauseMessage: state.queueRunnerState?.lastError,
+        alarms: state.alarms
+      });
+      assert.equal(response?.status, 'ok', diagnostic);
+      assert.equal(state.status, 'PAUSED', diagnostic);
+      assert.match(state.queueRunnerState?.lastError || '', /Chrome restarted.*select Resume/, diagnostic);
+      assert.equal(state.currentTabId, null, diagnostic);
       assert.equal(state.nextPromptTime, null);
       assert.equal(state.isNetworkStreaming, false);
       assert.deepEqual(state.queue.map(({ id, text, status }) => [id, text, status]), [
@@ -113,6 +127,8 @@ test('a full browser restart preserves the queue and waits for a new chat', { ti
       assert.equal(state.alarms.some(name => [
         'qprompter_next_prompt', 'qprompter_retry_find_tab', 'qprompter_safety_timeout', 'keepAlive'
       ].includes(name)), false);
+      await panel.getByText(/Chrome restarted.*select Resume/).waitFor({ timeout: 10_000 });
+      await panel.getByRole('button', { name: 'Resume' }).waitFor({ timeout: 5_000 });
       const unsupported = await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'QUEUE_RESUME' }));
       assert.equal(unsupported.status, 'error');
       assert.equal(await worker.evaluate(async () => (await chrome.storage.local.get('status')).status), 'PAUSED');

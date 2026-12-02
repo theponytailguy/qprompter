@@ -541,6 +541,10 @@ async function syncFullUI() {
     activeTargetTabId = data.queueRunnerState.targetTabId ?? null;
   }
 
+  activePauseMessage = activeStatus === 'PAUSED' && activeTargetTabId == null
+    ? data.queueRunnerState?.lastError || ''
+    : '';
+
   if (activeTargetTabId) {
     try {
       const tab = await chrome.tabs.get(activeTargetTabId);

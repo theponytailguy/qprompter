@@ -34,6 +34,7 @@ const ALARM_SAFETY       = 'qprompter_safety_timeout';
 const ALARM_RETRY_TAB    = 'qprompter_retry_find_tab';
 const ALARM_KEEPALIVE    = 'keepAlive';
 const SESSION_LOCK       = 'qprompter_processing_lock';
+const SESSION_READY      = 'qprompter_browser_session_ready';
 const SESSION_REQUESTS   = 'qprompter_active_requests';
 const SAFETY_TIMEOUT_MIN = 5;          // minutes before we force-advance the queue
 const MIN_ALARM_DELAY_SEC = 30;        // packed MV3 extensions clamp alarms below 30s
@@ -489,11 +490,25 @@ chrome.runtime.onInstalled.addListener(() => {
 // ── Startup recovery ───────────────────────────────────────────────────────
 // Unlike a service worker wake, a full browser restart invalidates tab IDs.
 chrome.runtime.onStartup.addListener(() => {
-  startupRecovery = recoverAfterBrowserRestart().catch(error => {
-    console.error('[Qprompter] Startup recovery failed:', error);
+  ensureBrowserSession().catch(error => console.error('[Qprompter] Startup recovery failed:', error));
+  initMarketplace({ showBadge: true }).catch(error => console.warn('[Qprompter] Marketplace init failed:', error.message));
+});
+
+// Session storage survives service worker sleep, but is empty after Chrome
+// restarts. Validate it before processing any alarm or queue command, even
+// when the worker is first activated by a message rather than onStartup.
+function ensureBrowserSession() {
+  startupRecovery ??= (async () => {
+    const ready = await chrome.storage.session.get(SESSION_READY);
+    if (ready[SESSION_READY]) return;
+    await recoverAfterBrowserRestart();
+    await chrome.storage.session.set({ [SESSION_READY]: true });
+  })().catch(error => {
+    startupRecovery = null;
+    throw error;
   });
   return startupRecovery;
-});
+}
 
 async function recoverAfterBrowserRestart() {
   const data = await chrome.storage.local.get(['status', 'queueRunnerState']);
@@ -506,8 +521,6 @@ async function recoverAfterBrowserRestart() {
     await chrome.storage.local.set({ currentTabId: null, isNetworkStreaming: false });
     await restoreQueueRunnerState();
   }
-
-  await initMarketplace({ showBadge: true });
 }
 
 // ── Keepalive port handler ─────────────────────────────────────────────────
@@ -522,7 +535,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
 // ── Alarm dispatcher ───────────────────────────────────────────────────────
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (startupRecovery) await startupRecovery;
+  await ensureBrowserSession();
   console.log('[Qprompter] Alarm fired:', alarm.name);
 
   if (alarm.name === ALARM_NEXT) {
@@ -562,7 +575,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 // ── Message hub ────────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handle = async () => {
-    if (startupRecovery) await startupRecovery;
+    await ensureBrowserSession();
     switch (message.type || message.action) {
       case 'QUEUE_START':
       case 'START_QUEUE':   await startQueue(message.tabId);       return { status: 'started', state: sanitizeQueueRunnerState() };
