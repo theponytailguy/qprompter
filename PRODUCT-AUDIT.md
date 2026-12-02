@@ -2,7 +2,7 @@
 
 **Release decision — ready for a small desktop Chrome pilot. A public launch still needs evidence from signed-in AI sites and first-time users.**
 
-Regression fixes verified 1 December 2026. The downloadable build is `dist/qprompter-1.5.0.zip`. The 2 December asset update added the selected black-and-white QP logo, six icon sizes and a 1024 px master. Its 25 runtime files match the reviewed source byte for byte. The automated suite ran against the source files. Every runtime file in the ZIP was compared byte for byte with that source.
+Regression fixes verified 1 December 2026. The downloadable build is `dist/qprompter-1.5.0.zip`. The 2 December asset update added the selected black-and-white QP logo, six icon sizes and a 1024 px master. The MIT license is included in the ZIP. Its 26 packaged files match the reviewed source byte for byte. The automated suite ran against the source files. Every runtime file in the ZIP was compared byte for byte with that source.
 
 ## What the checks established
 

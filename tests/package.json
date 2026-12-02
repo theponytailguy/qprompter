@@ -4,6 +4,11 @@
   "scripts": {
     "test": "node --test --test-isolation=none --test-concurrency=1 *.test.mjs"
   },
-  "engines": { "node": ">=24" },
-  "devDependencies": { "jsdom": "29.1.1" }
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "jsdom": "29.1.1"
+  },
+  "license": "MIT"
 }

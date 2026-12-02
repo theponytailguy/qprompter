@@ -6,9 +6,10 @@
 
 ### Prompt queues for AI chat tabs
 
-Compose prompts, set the gap between them, and run a queue from Chrome's side panel.
+An MIT-licensed, open-source Chrome extension. Compose prompts, set the gap between them, and run a queue from Chrome's side panel.
 
 <p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-238636?style=flat-square" alt="MIT License"></a>
   <a href="manifest.json"><img src="https://img.shields.io/badge/version-1.5.0-111111?style=flat-square" alt="Version 1.5.0"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome-120%2B-111111?style=flat-square" alt="Chrome 120 or newer declared in the manifest"></a>
   <a href="manifest.json"><img src="https://img.shields.io/badge/extension-Manifest_V3-111111?style=flat-square" alt="Manifest V3 extension"></a>
@@ -17,7 +18,7 @@ Compose prompts, set the gap between them, and run a queue from Chrome's side pa
 
 **[Download v1.5.0 ZIP · 3.44 MB](https://github.com/sachinsplanet/qprompter/raw/refs/heads/main/dist/qprompter-1.5.0.zip)**
 
-[Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Platforms](#platform-coverage) · [FAQ](#faq) · [Development](#development)
+[Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Platforms](#platform-coverage) · [FAQ](#faq) · [Development](#development) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -240,7 +241,7 @@ python3 - <<'PYTHON'
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
-runtime = """manifest.json background.js tab-runner.js tab-state.js backup.js
+runtime = """LICENSE manifest.json background.js tab-runner.js tab-state.js backup.js
 page-probe.js content.js prompts-library.js template-library.js studio.css
 sidepanel.html sidepanel.css sidepanel.js popup.html popup.css popup.js
 offscreen.html offscreen.js""".split()
@@ -262,6 +263,10 @@ Chrome’s shortcut assignment is visible at `chrome://extensions/shortcuts`.
 
 [Report a bug](https://github.com/sachinsplanet/qprompter/issues/new) with the extension version, Chrome version, provider, and steps to reproduce it. Remove private prompt text and account details from logs or screenshots you share.
 
-For a feature request, describe the workflow you want to complete. Code contributions can be submitted through a pull request. Run the tests relevant to the change and describe any live provider checks you completed.
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, checks, and pull request instructions. For a feature request, describe the workflow you want to complete.
 
 [Browse issues](https://github.com/sachinsplanet/qprompter/issues) · [Review pull requests](https://github.com/sachinsplanet/qprompter/pulls) · [Product audit](PRODUCT-AUDIT.md)
+
+## License
+
+QPrompter is open source under the [MIT License](LICENSE). You can use, modify, and redistribute it, including commercially, while retaining the copyright and license notices.
