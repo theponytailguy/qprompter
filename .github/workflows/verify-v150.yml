@@ -1,0 +1,44 @@
+name: Verify QPrompter 1.5.0 ZIP
+
+on:
+  push:
+    branches: [dot/verify-v150]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Run checked-in Node 24 product checks
+        run: |
+          npm install --prefix tests --ignore-scripts --no-audit --no-fund --no-package-lock
+          npm --prefix tests test
+      - name: Extract and identify the exact downloadable ZIP
+        shell: bash
+        run: |
+          archive=dist/qprompter-1.5.0.zip
+          test "$(git hash-object "$archive")" = 32c880bb94e31d992d3608f4fb69051076a63ece
+          unzip -tq "$archive"
+          mkdir "$RUNNER_TEMP/qprompter-package"
+          unzip -q "$archive" -d "$RUNNER_TEMP/qprompter-package"
+          mapfile -t manifests < <(find "$RUNNER_TEMP/qprompter-package" -type f -name manifest.json)
+          test "${#manifests[@]}" -eq 1
+          echo "QPROMPTER_EXTENSION_DIR=$(dirname "${manifests[0]}")" >> "$GITHUB_ENV"
+      - name: Install Chromium browser harness
+        working-directory: test/browser
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install playwright install --with-deps --no-shell chromium
+      - name: Test shipped ZIP in Chromium against offline chat fixtures
+        working-directory: test/browser
+        run: npm test
