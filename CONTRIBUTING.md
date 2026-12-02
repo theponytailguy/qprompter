@@ -4,7 +4,7 @@ Contributions are welcome, including bug reports, provider compatibility fixes, 
 
 ## Report a bug or suggest a feature
 
-Search the [existing issues](https://github.com/sachinsplanet/qprompter/issues), then open an issue with the workflow or problem you want to address.
+Search the [existing issues](https://github.com/theponytailguy/qprompter/issues), then open an issue with the workflow or problem you want to address.
 
 For bugs, include the extension version, Chrome version, provider, steps to reproduce, and expected and actual behavior. Mention whether the tab was active or in the background. Remove private prompts, account details, and credentials from any screenshots or logs.
 
@@ -39,7 +39,7 @@ The [packaging instructions](README.md#packaging) rebuild the extension ZIP, inc
 
 ## Submit a pull request
 
-Open a pull request from your branch to `sachinsplanet/qprompter`'s `main` branch. Explain the problem, what changed, how you checked it, and any remaining limitations. Link the relevant issue when there is one.
+Open a pull request from your branch to `theponytailguy/qprompter`'s `main` branch. Explain the problem, what changed, how you checked it, and any remaining limitations. Link the relevant issue when there is one.
 
 ## License
 

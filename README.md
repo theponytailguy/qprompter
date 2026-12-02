@@ -16,7 +16,7 @@ An MIT-licensed, open-source Chrome extension. Compose prompts, set the gap betw
   <a href="#verification"><img src="https://img.shields.io/badge/local_checks-114_passed-238636?style=flat-square" alt="114 local automated checks passed on 2 December 2026"></a>
 </p>
 
-**[Download v1.5.0 ZIP · 3.44 MB](https://github.com/sachinsplanet/qprompter/raw/refs/heads/main/dist/qprompter-1.5.0.zip)**
+**[Download v1.5.0 ZIP · 3.44 MB](https://github.com/theponytailguy/qprompter/raw/refs/heads/main/dist/qprompter-1.5.0.zip)**
 
 [Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Platforms](#platform-coverage) · [FAQ](#faq) · [Development](#development) · [Contributing](CONTRIBUTING.md)
 
@@ -27,7 +27,7 @@ An MIT-licensed, open-source Chrome extension. Compose prompts, set the gap betw
 
 ## Quick start
 
-1. [Download the extension ZIP](https://github.com/sachinsplanet/qprompter/raw/refs/heads/main/dist/qprompter-1.5.0.zip) and extract it.
+1. [Download the extension ZIP](https://github.com/theponytailguy/qprompter/raw/refs/heads/main/dist/qprompter-1.5.0.zip) and extract it.
 2. Open `chrome://extensions` in desktop Chrome and enable **Developer mode**.
 3. Choose **Load unpacked** and select the extracted folder containing `manifest.json`.
 4. Open an AI chat site listed in [Platform coverage](#platform-coverage) and sign in.
@@ -261,11 +261,11 @@ Chrome’s shortcut assignment is visible at `chrome://extensions/shortcuts`.
 
 ## Contributing and support
 
-[Report a bug](https://github.com/sachinsplanet/qprompter/issues/new) with the extension version, Chrome version, provider, and steps to reproduce it. Remove private prompt text and account details from logs or screenshots you share.
+[Report a bug](https://github.com/theponytailguy/qprompter/issues/new) with the extension version, Chrome version, provider, and steps to reproduce it. Remove private prompt text and account details from logs or screenshots you share.
 
 Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, checks, and pull request instructions. For a feature request, describe the workflow you want to complete.
 
-[Browse issues](https://github.com/sachinsplanet/qprompter/issues) · [Review pull requests](https://github.com/sachinsplanet/qprompter/pulls) · [Product audit](PRODUCT-AUDIT.md)
+[Browse issues](https://github.com/theponytailguy/qprompter/issues) · [Review pull requests](https://github.com/theponytailguy/qprompter/pulls) · [Product audit](PRODUCT-AUDIT.md)
 
 ## License
 
