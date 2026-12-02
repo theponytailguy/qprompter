@@ -575,6 +575,7 @@ textarea:focus-visible,
 .close-btn,
 .btn-icon,
 .btn-seq,
+.btn-duplicate,
 .btn-trash,
 .btn-edit-prompt,
 .btn-edit-action {
@@ -602,6 +603,7 @@ textarea:focus-visible,
 .close-btn:hover,
 .btn-icon:hover,
 .btn-seq:hover,
+.btn-duplicate:hover,
 .btn-trash:hover,
 .btn-edit-prompt:hover,
 .btn-edit-action:hover {
@@ -614,6 +616,7 @@ textarea:focus-visible,
 .close-btn:active,
 .btn-icon:active,
 .btn-seq:active,
+.btn-duplicate:active,
 .btn-trash:active,
 .btn-edit-prompt:active,
 .btn-edit-action:active {
@@ -627,6 +630,7 @@ textarea:focus-visible,
 
 .btn:disabled,
 .btn-seq:disabled,
+.btn-duplicate:disabled,
 .btn-edit-prompt:disabled,
 .btn-edit-action:disabled {
   cursor: not-allowed;

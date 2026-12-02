@@ -1,1219 +1,352 @@
-import { ALL_PROMPTS, MARKETPLACE_VERSION } from './prompts-library.js';
+import { templateVariables, readTemplateLibrary, changeTemplateLibrary, libraryCatalog, findTemplates } from './template-library.js';
+import { createTabRunner, NEXT_ALARM, RESPONSE_ALARM } from './tab-runner.js';
+import { TAB_FIELDS, archivedTabValues, createTabStore, tabKey, serializeSharedWrite } from './tab-state.js';
+import { archiveKey, readBackup } from './backup.js';
 
-/**
- * Qprompter — Background Service Worker v1.2.0
- *
- * BACKGROUND PERSISTENCE ARCHITECTURE
- * ─────────────────────────────────────
- * MV3 service workers are terminated by Chrome after ~30 s of inactivity.
- * We survive this in three complementary layers:
- *
- *   Layer 1 — chrome.alarms (primary scheduler)
- *     All delays (even 5 s) are scheduled via chrome.alarms. Alarms persist
- *     on disk and wake the SW from a dead state. No setTimeout is ever used
- *     for queue scheduling.
- *
- *   Layer 2 - periodic keepalive alarm
- *     While the queue is RUNNING a lightweight periodic alarm refreshes state.
- *     Prompt dispatch still relies on durable alarms, so the service worker
- *     can idle normally while scheduled queue work continues.
- *
- *   Layer 3 — chrome.storage.session (transient lock)
- *     The processing lock and network counters live in session storage so
- *     they survive SW sleep/wake cycles within a browser session but are
- *     automatically cleared on Chrome restart (avoiding phantom locks).
- *
- *   Recovery — chrome.runtime.onStartup
- *     If Chrome restarts while the queue is RUNNING we detect the stale
- *     state on startup, reset any stuck items, and schedule an immediate
- *     alarm to resume processing.
- */
-
-// ── Constants ──────────────────────────────────────────────────────────────
-const ALARM_NEXT         = 'qprompter_next_prompt';
-const ALARM_SAFETY       = 'qprompter_safety_timeout';
-const ALARM_RETRY_TAB    = 'qprompter_retry_find_tab';
-const ALARM_KEEPALIVE    = 'keepAlive';
-const SESSION_LOCK       = 'qprompter_processing_lock';
-const SESSION_REQUESTS   = 'qprompter_active_requests';
-const SAFETY_TIMEOUT_MIN = 5;          // minutes before we force-advance the queue
-const MIN_ALARM_DELAY_SEC = 30;        // packed MV3 extensions clamp alarms below 30s
-const MAX_RETRY_ATTEMPTS = 1;
-const INJECTION_BACKOFF_DELAYS_MS = [500, 1500, 3000];
-const DISPATCH_TIMEOUT_MS = 15_000;
-const STUCK_ITEM_MS      = 300_000;    // 5 min — how long "running" may sit before reset
-const KEEPALIVE_PORT     = 'qprompter_keepalive';
-const DEV_MODE           = false;
-
-const queueState = {
-  prompts: [],
-  currentIndex: 0,
-  isRunning: false,
-  isPaused: false,
-  timerDelay: 5000,
-  timerId: null,
-  targetTabId: null,
-  lastError: ''
-};
-
-let marketplacePrompts = [];
-let marketplacePromptMap = new Map();
-let marketplaceSearchIndex = {};
-let marketplaceCategoryCounts = {};
-let marketplaceReady = false;
-let marketplaceInitPromise = null;
-let marketplaceBadgeTimer = null;
-let nextPromptTimeout = null;
-let cachedTargetTabId = null;
-let localIsNetworkStreaming = false;
-let activeRequestCount = 0;
-
-// ── Side Panel setup ───────────────────────────────────────────────────────
-//
-// WHY this pattern:
-//
-//   ATTEMPT 1 (broken):
-//     onClicked → await setOptions() → open()
-//     Chrome's gesture context is consumed by the first `await`. open() fails.
-//
-//   ATTEMPT 2 (broken):
-//     setPanelBehavior({ openPanelOnActionClick: true }) + onClicked → setOptions()
-//     setPanelBehavior suppresses onClicked entirely per Chrome docs. The
-//     tab-scoping setOptions() call is dead code; panel opens globally.
-//
-//   ATTEMPT 3 (broken):
-//     onClicked → setOptions() [no await] → open()
-//     setOptions() dispatches an IPC to the browser process even without await.
-//     Chrome's strict gesture-context check considers this "activity before open()"
-//     and rejects the open() call with the same user-gesture error.
-//
-//   CORRECT PATTERN:
-//     • Call setOptions() at service-worker top level (runs once on SW start,
-//       before any user click). The path/enabled state is committed to the
-//       browser before the first click arrives.
-//     • onClicked contains ONLY open({ tabId }). No prior API calls, no await.
-//       The gesture context is fully intact.
-//     • Tab-scoping is preserved: open({ tabId }) tells Chrome to attach the
-//       panel to that specific tab only. Chrome hides it on other tabs and
-//       restores it when the user returns — this IS tab-specific behavior.
-//
-if (chrome.sidePanel) {
-  // ── Tab-scoped open via toolbar icon click ───────────────────────────────
-  // We do NOT use setPanelBehavior({ openPanelOnActionClick: true }) to prevent 
-  // the panel from sticking globally. Instead, we open it specifically for the 
-  // current tabId, preserving the user gesture by calling open() synchronously.
-  chrome.action.onClicked.addListener((tab) => {
-    chrome.sidePanel.open({ tabId: tab.id })
-      .catch(err => console.error('[Qprompter] sidePanel.open failed:', err));
-  });
-}
-
-if (chrome.commands && chrome.commands.onCommand) {
-  chrome.commands.onCommand.addListener((command) => {
-    if (command === 'open_side_panel') {
-      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        if (tabs && tabs[0]) {
-          const tab = tabs[0];
-          chrome.sidePanel.open({ tabId: tab.id })
-            .catch(err => console.error('[Qprompter] open via command failed:', err));
-        }
-      });
-    }
-  });
-}
-
-
-// Sync cachedTargetTabId and localIsNetworkStreaming with local storage on startup
-chrome.storage.local.get(['currentTabId', 'isNetworkStreaming'], (data) => {
-  cachedTargetTabId = data.currentTabId ?? null;
-  localIsNetworkStreaming = !!data.isNetworkStreaming;
-});
-
-// Update caches on storage updates
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local') {
-    if (changes.currentTabId) {
-      cachedTargetTabId = changes.currentTabId.newValue ?? null;
-    }
-    if (changes.isNetworkStreaming) {
-      localIsNetworkStreaming = !!changes.isNetworkStreaming.newValue;
-    }
-  }
-});
-
-// ── Session-state helpers ──────────────────────────────────────────────────
-// All in chrome.storage.session so they survive SW sleep within a browser
-// session but are wiped on Chrome restart (no phantom locks after reboot).
-
-async function getLock()     { const s = await chrome.storage.session.get(SESSION_LOCK);     return !!s[SESSION_LOCK]; }
-async function setLock(v)    { await chrome.storage.session.set({ [SESSION_LOCK]: v }); }
-function getRequests() { return activeRequestCount; }
-function setRequests(n) { activeRequestCount = n; }
-
-function computeCurrentIndex(prompts) {
-  const runningIndex = prompts.findIndex(item => item.status === 'running');
-  if (runningIndex >= 0) return runningIndex;
-  const pendingIndex = prompts.findIndex(item => (item.status || 'pending') === 'pending');
-  return pendingIndex >= 0 ? pendingIndex : prompts.length;
-}
-
-function computeTimerDelay(settings = {}, prompt = {}) {
-  const rawDelay = prompt.delay != null ? prompt.delay : (settings.defaultDelay || MIN_ALARM_DELAY_SEC);
-  const delayUnit = prompt.delay != null ? prompt.delayUnit : settings.defaultDelayUnit;
-  const seconds = delayUnit === 'minutes' ? rawDelay * 60 : rawDelay;
-  return Math.max(MIN_ALARM_DELAY_SEC, seconds) * 1000;
-}
-
-function sanitizeQueueRunnerState() {
-  return {
-    prompts: queueState.prompts,
-    currentIndex: queueState.currentIndex,
-    isRunning: queueState.isRunning,
-    isPaused: queueState.isPaused,
-    timerDelay: queueState.timerDelay,
-    timerId: null,
-    targetTabId: queueState.targetTabId ?? null,
-    lastError: queueState.lastError || ''
-  };
-}
-
-async function refreshQueueRunnerState() {
-  const data = await chrome.storage.local.get(['queue', 'settings', 'status', 'currentTabId', 'queueRunnerState']);
-  const prompts = Array.isArray(data.queue) ? data.queue : [];
-  const status = data.status || (data.queueRunnerState?.isPaused ? 'PAUSED' : data.queueRunnerState?.isRunning ? 'RUNNING' : 'IDLE');
-  const currentPrompt = prompts[computeCurrentIndex(prompts)] || prompts[0] || {};
-  queueState.prompts = prompts;
-  queueState.currentIndex = computeCurrentIndex(prompts);
-  queueState.isRunning = status === 'RUNNING';
-  queueState.isPaused = status === 'PAUSED';
-  queueState.timerDelay = computeTimerDelay(data.settings || {}, currentPrompt);
-  queueState.timerId = null;
-  queueState.targetTabId = data.currentTabId ?? null;
-  queueState.lastError = data.queueRunnerState?.lastError || '';
-  return sanitizeQueueRunnerState();
-}
-
-async function persistQueueRunnerState(extra = {}) {
-  if (extra.lastError !== undefined) queueState.lastError = extra.lastError;
-  if (extra.targetTabId !== undefined) queueState.targetTabId = extra.targetTabId;
-  const state = sanitizeQueueRunnerState();
-  await chrome.storage.local.set({ queueRunnerState: state });
-  return state;
-}
-
-async function publishQueueState(extra = {}) {
-  await refreshQueueRunnerState();
-  const state = await persistQueueRunnerState(extra);
-  broadcastRuntimeMessage({ type: 'STATE_UPDATE', state });
-  return state;
-}
-
-function broadcastRuntimeMessage(message) {
+const runners = new Map();
+const WATCHDOG_ALARM = 'qprompter:watchdog';
+const WEB_REQUEST_URLS = chrome.runtime.getManifest().host_permissions;
+const AI_HOSTS = new Set(WEB_REQUEST_URLS.map(pattern => new URL(pattern).hostname));
+function isSupportedTab(tab) {
   try {
-    chrome.runtime.sendMessage(message, () => void chrome.runtime.lastError);
-  } catch (_) {}
-}
-
-async function restoreQueueRunnerState() {
-  const data = await chrome.storage.local.get(['queueRunnerState', 'queue', 'settings', 'status', 'currentTabId']);
-  const saved = data.queueRunnerState || {};
-  const status = data.status || (saved.isPaused ? 'PAUSED' : saved.isRunning ? 'RUNNING' : 'IDLE');
-  queueState.prompts = Array.isArray(data.queue) ? data.queue : (saved.prompts || []);
-  queueState.currentIndex = Number.isFinite(saved.currentIndex) ? saved.currentIndex : computeCurrentIndex(queueState.prompts);
-  queueState.isRunning = status === 'RUNNING';
-  queueState.isPaused = status === 'PAUSED';
-  queueState.timerDelay = Number.isFinite(saved.timerDelay) ? saved.timerDelay : computeTimerDelay(data.settings || {}, queueState.prompts[queueState.currentIndex] || {});
-  queueState.timerId = null;
-  queueState.targetTabId = data.currentTabId ?? null;
-  queueState.lastError = saved.lastError || '';
-  await persistQueueRunnerState();
-  if (queueState.isRunning) {
-    if (data.settings?.enableBackgroundMode !== false) {
-      await startKeepAlive();
-    }
-    chrome.alarms.create(ALARM_NEXT, { delayInMinutes: MIN_ALARM_DELAY_SEC / 60 });
+    const url = new URL(tab.url);
+    return url.protocol === 'https:' && AI_HOSTS.has(url.hostname) &&
+      (url.hostname !== 'www.bing.com' || /^\/(chat|copilot)(\/|$)/.test(url.pathname));
   }
-  updateBadge();
-  return sanitizeQueueRunnerState();
+  catch (_) { return false; }
+}
+function runnerFor(tabId) {
+  tabKey(tabId, 'queue'); // Validate before creating a runner.
+  if (!runners.has(tabId)) runners.set(tabId, createTabRunner(tabId, { isSupportedTab, syncKeepAlive }));
+  return runners.get(tabId);
 }
 
-function perfLog(label, startTime) {
-  if (!DEV_MODE) return;
-  console.log(`[Qprompter Perf] ${label}: ${Date.now() - startTime}ms`);
-}
-
-function tokenize(text) {
-  return String(text || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, '')
-    .split(/\s+/)
-    .filter(token => token.length > 2);
-}
-
-function buildSearchIndex(prompts) {
-  const index = {};
-  prompts.forEach(prompt => {
-    const tokens = tokenize(`${prompt.name} ${prompt.description} ${(prompt.tags || []).join(' ')} ${prompt.prompt}`);
-    tokens.forEach(token => {
-      if (!index[token]) index[token] = [];
-      if (!index[token].includes(prompt.id)) index[token].push(prompt.id);
-    });
+// A tab-specific path also binds the UI to its owner without querying whichever
+// tab happens to be active when a user presses Start later.
+async function configurePanel(tab) {
+  if (!Number.isInteger(tab?.id)) return;
+  const enabled = isSupportedTab(tab);
+  await chrome.sidePanel.setOptions({
+    tabId: tab.id, path: `sidepanel.html?tabId=${tab.id}`, enabled
   });
-  return index;
+  await chrome.action.setTitle?.({ tabId: tab.id, title: enabled ? 'Open QPrompter in this tab' : 'Open an AI chat to use QPrompter' });
+  if (enabled) await chrome.action.enable?.(tab.id);
+  else await chrome.action.disable?.(tab.id);
 }
 
-function trimMarketplacePrompt(prompt) {
-  return {
-    id: prompt.id,
-    name: prompt.name,
-    description: prompt.description,
-    category: prompt.category,
-    tags: Array.isArray(prompt.tags) ? prompt.tags : []
-  };
+let keepAliveChanges = Promise.resolve();
+async function activeRunnerIds() {
+  const ids = (await chrome.tabs.query({})).map(tab => tab.id);
+  const statuses = await chrome.storage.local.get(ids.map(id => tabKey(id, 'status')));
+  const paused = ids.filter(id => statuses[tabKey(id, 'status')] === 'PAUSED');
+  const queues = await chrome.storage.local.get(paused.map(id => tabKey(id, 'queue')));
+  return ids.filter(id => statuses[tabKey(id, 'status')] === 'RUNNING' ||
+    queues[tabKey(id, 'queue')]?.some(item => item.status === 'running'));
 }
-
-function hydrateMarketplaceMemory(index = null) {
-  marketplacePrompts = ALL_PROMPTS;
-  marketplacePromptMap = new Map(ALL_PROMPTS.map(prompt => [prompt.id, prompt]));
-  marketplaceSearchIndex = index || buildSearchIndex(ALL_PROMPTS);
-  marketplaceCategoryCounts = ALL_PROMPTS.reduce((counts, prompt) => {
-    counts[prompt.category] = (counts[prompt.category] || 0) + 1;
-    return counts;
-  }, {});
-  marketplaceReady = true;
+async function refreshActiveProtection() {
+  await Promise.all((await activeRunnerIds()).map(id => runnerFor(id).refreshProtection()));
 }
-
-async function initMarketplace(options = {}) {
-  if (marketplaceInitPromise) return marketplaceInitPromise;
-  marketplaceInitPromise = (async () => {
-    const start = Date.now();
-    const cached = await chrome.storage.local.get([
-      'marketplaceIndex',
-      'marketplaceSearchIndex',
-      'marketplaceReady',
-      'marketplaceVersion'
-    ]);
-
-    if (
-      cached.marketplaceReady === true &&
-      cached.marketplaceVersion === MARKETPLACE_VERSION &&
-      cached.marketplaceIndex &&
-      cached.marketplaceSearchIndex
-    ) {
-      hydrateMarketplaceMemory(cached.marketplaceSearchIndex);
-      perfLog('Marketplace cache restore', start);
-      return marketplaceStatusPayload();
-    }
-
-    const indexStart = Date.now();
-    const nextSearchIndex = buildSearchIndex(ALL_PROMPTS);
-    perfLog('Search index build', indexStart);
-    hydrateMarketplaceMemory(nextSearchIndex);
-
-    await chrome.storage.local.set({
-      marketplaceIndex: ALL_PROMPTS.map(trimMarketplacePrompt),
-      marketplaceSearchIndex,
-      marketplaceReady: true,
-      marketplaceVersion: MARKETPLACE_VERSION,
-      marketplaceCategoryCounts
-    });
-
-    perfLog('Marketplace initialization', start);
-    if (options.showBadge) showMarketplaceReadyBadge();
-    broadcastRuntimeMessage(marketplaceStatusPayload());
-    return marketplaceStatusPayload();
-  })().finally(() => {
-    marketplaceInitPromise = null;
+function syncKeepAlive() {
+  keepAliveChanges = keepAliveChanges.catch(() => {}).then(async () => {
+    if ((await activeRunnerIds()).length) {
+      const alarm = await chrome.alarms.get(WATCHDOG_ALARM);
+      if (!alarm || alarm.periodInMinutes !== 0.5) {
+        await chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
+      }
+    } else await chrome.alarms.clear(WATCHDOG_ALARM);
   });
-  return marketplaceInitPromise;
+  return keepAliveChanges;
 }
 
-async function ensureMarketplaceReady() {
-  if (!marketplaceReady) await initMarketplace();
-}
-
-function marketplaceStatusPayload() {
-  return {
-    type: 'MARKETPLACE_STATUS_RESPONSE',
-    ready: marketplaceReady,
-    totalPrompts: marketplacePrompts.length || ALL_PROMPTS.length,
-    categoryCounts: marketplaceCategoryCounts
-  };
-}
-
-function filterMarketplaceByCategory(prompts, category = 'all') {
-  if (!category || category === 'all') return prompts;
-  return prompts.filter(prompt => prompt.category === category);
-}
-
-function marketplaceResultsPayload(prompts, total = marketplacePrompts.length) {
-  return {
-    type: 'MARKETPLACE_RESULTS',
-    prompts: prompts.map(trimMarketplacePrompt),
-    total,
-    filtered: prompts.length
-  };
-}
-
-async function getMarketplaceResults(category = 'all') {
-  await ensureMarketplaceReady();
-  const start = Date.now();
-  const prompts = filterMarketplaceByCategory(marketplacePrompts, category);
-  perfLog('Marketplace get response', start);
-  return marketplaceResultsPayload(prompts);
-}
-
-async function searchMarketplace(query = '', category = 'all') {
-  await ensureMarketplaceReady();
-  const start = Date.now();
-  const tokens = tokenize(query);
-  if (!tokens.length) return getMarketplaceResults(category);
-
-  const idSets = tokens
-    .map(token => marketplaceSearchIndex[token] || [])
-    .filter(ids => ids.length > 0)
-    .map(ids => new Set(ids));
-
-  if (!idSets.length) {
-    perfLog('Marketplace search response', start);
-    return marketplaceResultsPayload([], marketplacePrompts.length);
-  }
-
-  const [firstSet, ...restSets] = idSets;
-  const matchedIds = [...firstSet].filter(id => restSets.every(set => set.has(id)));
-  const prompts = filterMarketplaceByCategory(
-    matchedIds.map(id => marketplacePromptMap.get(id)).filter(Boolean),
-    category
-  );
-
-  perfLog('Marketplace search response', start);
-  return marketplaceResultsPayload(prompts, marketplacePrompts.length);
-}
-
-async function getMarketplacePrompt(id) {
-  await ensureMarketplaceReady();
-  return {
-    type: 'MARKETPLACE_DETAIL',
-    prompt: marketplacePromptMap.get(id) || null
-  };
-}
-
-async function useMarketplacePrompt(id) {
-  await ensureMarketplaceReady();
-  const prompt = marketplacePromptMap.get(id);
-  if (!prompt) {
-    return { type: 'MARKETPLACE_USED', success: false, promptName: '' };
-  }
-
-  const data = await chrome.storage.local.get(['queue']);
-  const queue = Array.isArray(data.queue) ? data.queue : [];
-  const queueItem = {
-    id: `marketplace-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-    text: prompt.prompt,
-    delay: MIN_ALARM_DELAY_SEC,
-    delayUnit: 'seconds',
-    imageMode: prompt.category === 'Image Generation',
-    status: 'pending'
-  };
-  const nextQueue = [...queue, queueItem];
-  await chrome.storage.local.set({ queue: nextQueue });
-  queueState.prompts = nextQueue;
-  queueState.currentIndex = computeCurrentIndex(nextQueue);
-  await publishQueueState();
-
-  return {
-    type: 'MARKETPLACE_USED',
-    success: true,
-    promptName: prompt.name
-  };
-}
-
-function showMarketplaceReadyBadge() {
-  if (!chrome.action) return;
-  if (marketplaceBadgeTimer) clearTimeout(marketplaceBadgeTimer);
-  chrome.action.setBadgeText({ text: '✓' });
-  chrome.action.setBadgeBackgroundColor({ color: '#22C55E' });
-  marketplaceBadgeTimer = setTimeout(() => {
-    marketplaceBadgeTimer = null;
-    updateBadge();
-  }, 3000);
-}
-
-// ── Storage bootstrap ──────────────────────────────────────────────────────
-chrome.runtime.onInstalled.addListener(() => {
-
-  initMarketplace({ showBadge: true }).catch(err => console.warn('[Qprompter] Marketplace init failed:', err.message));
-  chrome.storage.local.get(['queue','history','library','settings','status','queueRunnerState'], (result) => {
+// Session storage survives worker suspension but resets on browser restart.
+// Archive old tab IDs before any UI/message can attach to a newly reused ID.
+let bootstrapPromise;
+function bootstrap() {
+  if (!bootstrapPromise) bootstrapPromise = (async () => {
+    // Panel setup is independent of queue recovery: a UI API failure must not
+    // prevent background alarms or completion messages from being processed.
+    try {
+      await chrome.sidePanel.setOptions({ enabled: false });
+      await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+    } catch (error) { console.error('[Qprompter] Panel setup failed:', error.message); }
+    const session = await chrome.storage.session.get(['qprompterTabSession']);
+    await chrome.storage.local.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' });
+    if (!session.qprompterTabSession) {
+      const data = await chrome.storage.local.get(null);
+      const tabIds = [...new Set(Object.keys(data).flatMap(key => {
+        const match = /^qprompter:tab:(\d+):/.exec(key);
+        return match ? [Number(match[1])] : [];
+      }))];
+      const saved = data.savedTabQueues || [];
+      const released = {};
+      for (const tabId of tabIds) {
+        Object.assign(released, archivedTabValues(tabId));
+        const queue = data[tabKey(tabId, 'queue')];
+        const history = data[tabKey(tabId, 'history')] || [];
+        if (queue?.length || history.length) saved.unshift({
+          tabId, queue: queue || [], history,
+          savedAt: new Date().toISOString()
+        });
+      }
+      if (tabIds.length) {
+        await chrome.storage.local.set({ ...released, savedTabQueues: saved.slice(0, 30) });
+        const obsolete = Object.keys(data).filter(key => key.startsWith('qprompter:tab:'));
+        await chrome.storage.local.remove([...new Set([...obsolete, ...Object.keys(released)])]);
+        const alarms = await chrome.alarms.getAll();
+        await Promise.all(alarms.filter(alarm => alarm.name.startsWith('qprompter:')).map(alarm => chrome.alarms.clear(alarm.name)));
+      }
+      await chrome.storage.session.set({ qprompterTabSession: true });
+    }
+    const shared = await chrome.storage.local.get(['settings', 'library']);
     const updates = {};
-    if (!result.queue)    updates.queue   = [];
-    if (!result.history)  updates.history = [];
-    if (!result.library)  updates.library = getInitialLibrary();
-    else {
-      const existingIds = new Set(result.library.map(item => item.id));
-      const missing = getInitialLibrary().filter(item => !existingIds.has(item.id));
-      if (missing.length > 0) updates.library = [...result.library, ...missing];
+    if (!shared.settings) updates.settings = { defaultDelay: 30, defaultDelayUnit: 'seconds', waitResponse: false, enableBackgroundMode: true, autoScroll: true, showNotification: true };
+    if (!shared.library) updates.library = getInitialLibrary();
+    if (Object.keys(updates).length) await chrome.storage.local.set(updates);
+    await retireLegacyKeepAlive();
+    const tabs = await chrome.tabs.query({});
+    await Promise.all(tabs.map(tab => configurePanel(tab).catch(() => {})));
+    const all = await chrome.storage.local.get(tabs.map(tab => tabKey(tab.id, 'status')));
+    for (const tab of tabs) {
+      if (all[tabKey(tab.id, 'status')] === 'RUNNING') await runnerFor(tab.id).recover();
     }
-    if (!result.status)   updates.status  = 'IDLE';
-    if (!result.queueRunnerState) {
-      updates.queueRunnerState = sanitizeQueueRunnerState();
+    await syncKeepAlive();
+  })().catch(error => { bootstrapPromise = null; throw error; });
+  return bootstrapPromise;
+}
+
+bootstrap().catch(error => console.error('[Qprompter] Initialization failed:', error));
+chrome.runtime.onInstalled.addListener(() => { bootstrap().then(() => initMarketplace()).catch(console.error); });
+chrome.runtime.onStartup.addListener(() => { bootstrap().catch(console.error); });
+chrome.tabs.onCreated.addListener(tab => { bootstrap().then(() => configurePanel(tab)).catch(() => {}); });
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  if (!info.url && info.status !== 'complete') return;
+  bootstrap().then(async () => {
+    await configurePanel(tab);
+    if (info.url || (runners.has(tabId) && !isSupportedTab(tab))) await runnerFor(tabId).onNavigation(info.url || '');
+  }).catch(console.error);
+});
+chrome.tabs.onRemoved.addListener(tabId => {
+  bootstrap().then(async () => {
+    await runnerFor(tabId).dispose();
+    runners.delete(tabId);
+    await chrome.storage.local.remove([...TAB_FIELDS].map(field => tabKey(tabId, field)));
+    await syncKeepAlive();
+  }).catch(console.error);
+});
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command !== 'open_side_panel') return;
+  if (Number.isInteger(tab?.id)) {
+    if (isSupportedTab(tab)) chrome.sidePanel.open({ tabId: tab.id }).catch(console.error);
+  }
+  else chrome.tabs.query({ active: true, currentWindow: true }).then(([active]) => {
+    if (active && isSupportedTab(active)) return chrome.sidePanel.open({ tabId: active.id });
+  }).catch(console.error);
+});
+
+let legacyClaim = Promise.resolve();
+function migrateLegacyQueue(tabId) {
+  legacyClaim = legacyClaim.catch(() => {}).then(async () => {
+    const data = await chrome.storage.local.get(['legacyQueueMigrated', 'legacyHistoryMigrated', 'queue', 'history', 'currentTabId']);
+    // Older builds marked an empty queue migrated while leaving its history behind.
+    const skippedHistory = !data.legacyHistoryMigrated && !data.queue?.length && data.history?.length;
+    if (data.legacyQueueMigrated && !skippedHistory) return;
+    // A legacy bound queue belongs to its original tab, never an arbitrary panel.
+    if (data.currentTabId != null && data.currentTabId !== tabId) {
+      const oldTab = await chrome.tabs.get(data.currentTabId).catch(() => null);
+      if (oldTab) return;
     }
-    if (!result.settings) {
-      updates.settings = {
-        defaultDelay:         MIN_ALARM_DELAY_SEC,
-        defaultDelayUnit:     'seconds',
-        defaultRepeat:        1,
-        // default false: Smart Response Waiter off by default
-        waitResponse:         false,
-        enableBackgroundMode: true,
-        showTimer:            true,
-        autoScroll:           true,
-        persistQueue:         true,
-        retryFailed:          false,
-        pauseNoTab:           true,
-        autoDetectTab:        true,
-        preferActive:         true,
-        showNotification:     true,
-        clearOnComplete:      false,
-        lightTheme:           false
-      };
-    } else if (result.settings.pauseNoTab === undefined) {
-      updates.settings = { ...result.settings, pauseNoTab: true };
-    }
-    chrome.storage.local.set(updates, () => {
-      restoreQueueRunnerState().catch(() => {});
+    const store = createTabStore(tabId);
+    const current = await store.get(['queue', 'history']);
+    const queue = (data.queue || []).map(item => item.status === 'running'
+      ? { ...item, status: 'failed', error: 'Interrupted legacy run; review the chat before retrying.' } : item);
+    const history = data.history || [];
+    await serializeSharedWrite(async () => {
+      const values = { legacyQueueMigrated: true, legacyHistoryMigrated: true };
+      if (queue.length || history.length) {
+        if (!current.queue?.length && !current.history?.length) {
+          Object.assign(values, { queue, history, status: queue.length ? 'PAUSED' : 'IDLE',
+            lastError: queue.length ? 'Previous queue restored. Review it before resuming.' : '' });
+        } else {
+          const { savedTabQueues = [] } = await chrome.storage.local.get(['savedTabQueues']);
+          values.savedTabQueues = [{ tabId, queue, history, savedAt: new Date().toISOString() }, ...savedTabQueues].slice(0, 30);
+        }
+      }
+      // Commit the recovered work and its marker together so a failed write can be retried.
+      await store.set(values);
     });
+    // Keep the original data as a migration backup; new runners never read it.
+    for (const name of ['qprompter_next_prompt', 'qprompter_safety_timeout', 'qprompter_retry_find_tab', 'keepAlive']) await chrome.alarms.clear(name);
   });
-});
+  return legacyClaim;
+}
 
-// ── Startup recovery ───────────────────────────────────────────────────────
-// Fires when Chrome itself restarts. Session storage is gone (lock cleared).
-// If we find a stale RUNNING status in local storage we heal the queue and
-// schedule a minimum-delay alarm to resume.
-chrome.runtime.onStartup.addListener(async () => {
-  console.log('[Qprompter] Chrome startup — checking for stale run state.');
+function owningTabId(message, sender) {
+  const path = new URL(sender.url || chrome.runtime.getURL('sidepanel.html'));
+  const raw = path.searchParams.get('tabId');
+  const id = raw !== null ? Number(raw) : message.tabId;
+  if (!Number.isInteger(id) || id < 0) throw new Error('This panel has no owning tab. Reopen Qprompter from the AI tab.');
+  if (message.tabId != null && message.tabId !== id) throw new Error('Panel tab does not match the requested queue.');
+  return id;
+}
 
-  await initMarketplace({ showBadge: true });
-  const data = await chrome.storage.local.get(['status', 'queue', 'queueRunnerState', 'settings']);
-
-  // Reset tab binding on browser restart as tab IDs will have regenerated
-  await chrome.storage.local.set({ currentTabId: null });
-
-  if (data.queueRunnerState?.isRunning || data.status === 'RUNNING' || data.status === 'PAUSED') {
-    // Heal any stuck "running" items from the previous session.
-    const queue = (data.queue || []).map(item =>
-      item.status === 'running' ? { ...item, status: 'pending' } : item
-    );
-    // Keep PAUSED as-is (user can resume manually); only auto-resume RUNNING.
-    if (data.status === 'RUNNING') {
-      await chrome.storage.local.set({ queue, nextPromptTime: null });
-      console.log('[Qprompter] Startup: was RUNNING — scheduling minimum-delay resume.');
-      if (data.settings?.enableBackgroundMode !== false) {
-        await startKeepAlive();
-      }
-      chrome.alarms.create(ALARM_NEXT, { delayInMinutes: MIN_ALARM_DELAY_SEC / 60 });
-    } else {
-      await chrome.storage.local.set({ queue });
-    }
-  }
-  await restoreQueueRunnerState();
-  updateBadge();
-});
-
-// ── Keepalive port handler ─────────────────────────────────────────────────
-// Background-mode heartbeat. Durable prompt scheduling still uses ALARM_NEXT.
-chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== KEEPALIVE_PORT) return;
-  console.log('[Qprompter] Keepalive port connected — SW will not be terminated.');
-  port.onDisconnect.addListener(() => {
-    console.log('[Qprompter] Keepalive port disconnected.');
-  });
-});
-
-// ── Alarm dispatcher ───────────────────────────────────────────────────────
-chrome.alarms.onAlarm.addListener(async (alarm) => {
-  console.log('[Qprompter] Alarm fired:', alarm.name);
-
-  if (alarm.name === ALARM_NEXT) {
-    await processNextPrompt();
-    return;
-  }
-
-  if (alarm.name === ALARM_SAFETY) {
-    // NOTIFY_GENERATION_COMPLETE was never received within the safety window.
-    // Force-advance the queue so it never hangs forever.
-    console.warn('[Qprompter] Safety timeout — forcing generation-complete.');
-    await handleGenerationComplete(null, { forced: true });
-    return;
-  }
-
-  if (alarm.name === ALARM_RETRY_TAB) {
-    // We previously couldn't find an AI tab. Try again.
-    const data = await chrome.storage.local.get(['status']);
-    if (data.status === 'RUNNING') await processNextPrompt();
-    return;
-  }
-
-  if (alarm.name === ALARM_KEEPALIVE) {
-    await refreshQueueRunnerState();
-    if (queueState.isRunning) {
-      await persistQueueRunnerState();
-      // Revive offscreen keepalive if it got closed or zombified
-      if (!(await isOffscreenDocumentOpen())) {
-        console.warn('[Qprompter] Keep-alive alarm detected missing offscreen document. Reviving.');
-        await startKeepAlive();
-      }
-    }
-    return;
-  }
-});
-
-// ── Message hub ────────────────────────────────────────────────────────────
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  // Broadcasts are for panels, not commands back to this router.
+  const type = message.type || message.action;
+  if (['STATE_UPDATE', 'PROMPT_FIRED', 'QUEUE_COMPLETE', 'QUEUE_ERROR', 'MARKETPLACE_STATUS_RESPONSE'].includes(type)) return false;
   const handle = async () => {
-    switch (message.type || message.action) {
-      case 'QUEUE_START':
-      case 'START_QUEUE':   await startQueue(message.tabId);       return { status: 'started', state: sanitizeQueueRunnerState() };
-      case 'QUEUE_PAUSE':
-      case 'PAUSE_QUEUE':   await pauseQueue();       return { status: 'paused', state: sanitizeQueueRunnerState() };
-      case 'QUEUE_STOP':
-      case 'STOP_QUEUE':    await stopQueue();        return { status: 'stopped', state: sanitizeQueueRunnerState() };
-      case 'QUEUE_RESUME':
-      case 'RESUME_QUEUE':  await resumeQueue(message.tabId);      return { status: 'resumed', state: sanitizeQueueRunnerState() };
-      case 'QUEUE_UPDATE':  await updateQueueFromPopup(message.prompts || []); return { status: 'updated', state: sanitizeQueueRunnerState() };
-      case 'TIMER_UPDATE':  await updateTimerFromPopup(message.delay); return { status: 'updated', state: sanitizeQueueRunnerState() };
-      case 'GET_STATE':     return { status: 'ok', state: await publishQueueState() };
-      case 'MARKETPLACE_STATUS': return await initMarketplace();
-      case 'MARKETPLACE_GET': return await getMarketplaceResults(message.category || 'all');
-      case 'MARKETPLACE_SEARCH': return await searchMarketplace(message.query || '', message.category || 'all');
-      case 'MARKETPLACE_GET_ONE': return await getMarketplacePrompt(message.id);
-      case 'MARKETPLACE_USE': return await useMarketplacePrompt(message.id);
+    await bootstrap();
+    if (type === 'OFFSCREEN_HEARTBEAT') return { status: 'retired' };
+    const fromChat = ['NOTIFY_GENERATION_COMPLETE', 'CHECK_PROGRESS', 'CONTENT_SCRIPT_ERROR'].includes(type);
+    const page = (sender.url || '').split(/[?#]/)[0];
+    if (fromChat && !Number.isInteger(sender.tab?.id)) throw new Error('This message requires an owning chat tab.');
+    if (!fromChat && !['sidepanel.html', 'popup.html'].some(path => page === chrome.runtime.getURL(path))) {
+      throw new Error('Open the extension panel to change your workspace.');
+    }
+    if (type === 'MARKETPLACE_STATUS') return initMarketplace();
+    if (type === 'MARKETPLACE_GET') return getMarketplaceResults(message.category || 'all', message.scope || 'all');
+    if (type === 'MARKETPLACE_SEARCH') return searchMarketplace(message.query || '', message.category || 'all', message.scope || 'all');
+    if (type === 'MARKETPLACE_CHANGE') return changeMarketplace(message.change);
+    if (type === 'MARKETPLACE_GET_ONE') return getMarketplacePrompt(message.id);
+    const tabId = fromChat ? sender.tab.id : owningTabId(message, sender);
+    const runner = runnerFor(tabId);
+    switch (type) {
+      case 'TAB_INITIALIZE':
+        await migrateLegacyQueue(tabId);
+        return { status: 'ok', state: await runner.initialize() };
+      case 'GET_STATE': return { status: 'ok', state: await runner.state() };
+      case 'TAB_DATA_SET': return { status: 'updated', state: await runner.setData(message.values || {}, message.expected) };
+      case 'RESTORE_BACKUP': {
+        const state = await runner.restoreBackup(message.backup, message.expected);
+        if (message.backup.settings && 'enableBackgroundMode' in message.backup.settings) await refreshActiveProtection();
+        return { status: 'updated', state };
+      }
+      case 'DELETE_SAVED_QUEUE': {
+        await serializeSharedWrite(async () => {
+          const { savedTabQueues = [] } = await chrome.storage.local.get(['savedTabQueues']);
+          const kept = savedTabQueues.filter(saved => archiveKey(saved) !== message.key);
+          if (kept.length === savedTabQueues.length) throw new Error('That saved queue is no longer available.');
+          await chrome.storage.local.set({ savedTabQueues: kept });
+        });
+        return { status: 'updated' };
+      }
+      case 'PREFERENCES_UPDATE': {
+        const patch = readBackup({ settings: message.settings }).settings;
+        await serializeSharedWrite(async () => {
+          const { settings } = await chrome.storage.local.get(['settings']);
+          const values = { settings: { ...settings, ...patch } };
+          if ('useDefaultTimer' in patch) values.useDefaultTimer = patch.useDefaultTimer;
+          await chrome.storage.local.set(values);
+        });
+        if ('enableBackgroundMode' in patch) await refreshActiveProtection();
+        return { status: 'updated' };
+      }
+      case 'QUEUE_UPDATE': return { status: 'updated', state: await runner.setData({ queue: message.prompts || [] }) };
+      case 'TIMER_UPDATE': return { status: 'updated' }; // Settings are shared; existing item timers retain their value.
+      case 'QUEUE_START': case 'START_QUEUE': case 'QUEUE_RESUME': case 'RESUME_QUEUE':
+        return { status: 'started', state: await runner.start(message) };
+      case 'QUEUE_PAUSE': case 'PAUSE_QUEUE': return { status: 'paused', state: await runner.pause() };
+      case 'QUEUE_STOP': case 'STOP_QUEUE': return { status: 'stopped', state: await runner.stop() };
       case 'NOTIFY_GENERATION_COMPLETE':
-        await handleGenerationComplete(sender.tab?.id ?? null);
+        if (!sender.tab) throw new Error('Completion must come from the owning chat tab.');
+        await runner.complete(message.promptId, message.dispatchId);
+        return { status: 'acknowledged' };
+      case 'CHECK_PROGRESS':
+        if (!sender.tab) throw new Error('Progress checks must come from the owning chat tab.');
+        await runner.watchdog();
         return { status: 'acknowledged' };
       case 'CONTENT_SCRIPT_ERROR':
-        await handlePromptFailed(message.error, sender.tab?.id ?? null);
+        if (!sender.tab) throw new Error('Errors must come from the owning chat tab.');
+        await runner.fail(message.promptId, message.dispatchId, message.error);
         return { status: 'notified' };
-      case 'OFFSCREEN_HEARTBEAT':
-        // Offscreen document pings every 20s to keep SW event loop active.
-        // Refresh state so the SW has fresh queue data if it was sleeping.
-        await refreshQueueRunnerState();
-        return { status: 'alive' };
-      default:
-        return { status: 'unknown_action' };
+      case 'MARKETPLACE_USE': {
+        const { prompt } = await getMarketplacePrompt(message.id);
+        if (!prompt) return { success: false };
+        const store = createTabStore(tabId);
+        const { queue = [], queueRevision } = await store.get(['queue', 'queueRevision']);
+        await runner.setData({ queue: [...queue, { id: crypto.randomUUID(), text: prompt.prompt, delay: 30, delayUnit: 'seconds', status: 'pending', imageMode: prompt.category === 'Image Generation' }] }, { queueRevision: queueRevision ?? null });
+        return { type: 'MARKETPLACE_USED', success: true, promptName: prompt.name };
+      }
+      default: return { status: 'unknown_action' };
     }
   };
-  handle().then(sendResponse).catch(err => sendResponse({ status: 'error', error: err.message }));
+  handle().then(respond).catch(error => respond({ status: 'error', error: error.message }));
   return true;
 });
 
-// ── Automation controls ────────────────────────────────────────────────────
-async function startQueue(tabId) {
-  await refreshQueueRunnerState();
-  if (queueState.isRunning) return publishQueueState();
-  await startAutomation(tabId);
-  return publishQueueState();
-}
-
-async function pauseQueue() {
-  await pauseAutomation();
-  return publishQueueState();
-}
-
-async function resumeQueue(tabId) {
-  await resumeAutomation(tabId);
-  return publishQueueState();
-}
-
-async function stopQueue() {
-  await stopAutomation();
-  return publishQueueState();
-}
-
-async function updateQueueFromPopup(prompts) {
-  const nextQueue = Array.isArray(prompts) ? prompts : [];
-  await chrome.storage.local.set({ queue: nextQueue });
-  queueState.prompts = nextQueue;
-  queueState.currentIndex = computeCurrentIndex(nextQueue);
-  await publishQueueState();
-}
-
-async function updateTimerFromPopup(delay) {
-  const ms = Number(delay);
-  if (Number.isFinite(ms) && ms > 0) {
-    queueState.timerDelay = ms;
-    await persistQueueRunnerState();
-    broadcastRuntimeMessage({ type: 'STATE_UPDATE', state: sanitizeQueueRunnerState() });
-  }
-}
-
-async function startAutomation(tabId) {
-  const data = await chrome.storage.local.get(['queue', 'settings']);
-  const queue = (data.queue || []).map(item =>
-    item.status === 'running' ? { ...item, status: 'pending' } : item
-  );
-  const hasPendingPrompt = queue.some(item => (item.status || 'pending') === 'pending');
-  if (!hasPendingPrompt) {
-    throw new Error('Add at least one pending prompt before starting the queue.');
-  }
-
-  let targetTab = null;
-  if (tabId != null) {
-    targetTab = await chrome.tabs.get(tabId).catch(() => null);
-  }
-  if (!targetTab) {
-    targetTab = await findActiveSupportedAITab();
-  }
-  if (!targetTab) {
-    throw new Error('Open the AI chat tab you want Qprompter to control, then start the queue from that tab.');
-  }
-
-  await clearAllAlarms();
-  await setLock(false);
-  await chrome.storage.local.set({
-    status: 'RUNNING',
-    queue,
-    nextPromptTime: null,
-    currentTabId: targetTab.id,
-    isNetworkStreaming: false
-  });
-  queueState.targetTabId = targetTab.id;
-  updateBadge();
-  await publishQueueState({ targetTabId: targetTab.id, lastError: '' });
-
-  // Keep state warm while running when background mode is enabled.
-  if (data.settings?.enableBackgroundMode !== false) {
-    await startKeepAlive();
-  }
-
-  console.log('[Qprompter] Automation started — first prompt fires immediately.');
-  await processNextPrompt();
-}
-
-async function pauseAutomation(options = {}) {
-  const data = await chrome.storage.local.get(['queue']);
-  const queue = (data.queue || []).map(item =>
-    item.status === 'running' ? { ...item, status: 'pending' } : item
-  );
-  await clearAllAlarms();
-  await setLock(false);
-  await setRequests(0);
-  const updates = { status: 'PAUSED', queue, nextPromptTime: null, isNetworkStreaming: false };
-  if (options.clearTarget) {
-    updates.currentTabId = null;
-  }
-  await chrome.storage.local.set(updates);
-  updateBadge();
-  await publishQueueState(options.clearTarget ? { targetTabId: null } : {});
-  // Stop background wakeups on pause; the SW may now naturally idle.
-  await stopKeepAlive();
-  console.log('[Qprompter] Automation paused.');
-}
-
-async function stopAutomation() {
-  const data = await chrome.storage.local.get(['queue']);
-  const queue = (data.queue || []).map(item =>
-    item.status === 'running' ? { ...item, status: 'pending' } : item
-  );
-  await clearAllAlarms();
-  await setLock(false);
-  await setRequests(0);
-  await chrome.storage.local.set({
-    status: 'IDLE',
-    queue,
-    nextPromptTime: null,
-    currentTabId: null,
-    isNetworkStreaming: false
-  });
-  updateBadge();
-  await publishQueueState({ targetTabId: null, lastError: '' });
-  await stopKeepAlive();
-  console.log('[Qprompter] Automation stopped.');
-}
-
-async function resumeAutomation(tabId) {
-  const data = await chrome.storage.local.get(['settings', 'currentTabId']);
-  let targetTab = null;
-  const activeTabId = tabId ?? data.currentTabId;
-  if (activeTabId != null) {
-    targetTab = await getStoredTargetTab(activeTabId);
-    if (!targetTab) {
-      await chrome.storage.local.set({ currentTabId: null, isNetworkStreaming: false });
-      throw new Error('The bound AI tab is no longer available. Open the desired AI chat tab and resume from that tab.');
-    }
-  } else {
-    targetTab = await findActiveSupportedAITab();
-    if (!targetTab) {
-      throw new Error('Open the AI chat tab you want Qprompter to control, then resume from that tab.');
-    }
-  }
-
-  await clearAllAlarms();
-  await setLock(false);
-  await chrome.storage.local.set({
-    status: 'RUNNING',
-    nextPromptTime: null,
-    currentTabId: targetTab.id,
-    isNetworkStreaming: false
-  });
-  queueState.targetTabId = targetTab.id;
-  updateBadge();
-  await publishQueueState({ targetTabId: targetTab.id, lastError: '' });
-  if (data.settings?.enableBackgroundMode !== false) {
-    await startKeepAlive();
-  }
-  console.log('[Qprompter] Automation resumed.');
-  await processNextPrompt();
-}
-
-// ── Generation / Failure handlers ─────────────────────────────────────────
-async function handleGenerationComplete(tabId, opts = {}) {
-  const data = await chrome.storage.local.get(['status', 'queue', 'settings', 'currentTabId']);
-  if (data.status !== 'RUNNING') return;
-  if (tabId != null && data.currentTabId != null && tabId !== data.currentTabId) return;
-
-  const queue       = data.queue || [];
-  const activeIndex = queue.findIndex(item => item.status === 'running');
-  if (activeIndex === -1) return;
-
-  chrome.alarms.clear(ALARM_SAFETY);
-
-  const currentPrompt = queue[activeIndex];
-  const sentPrompt = { ...currentPrompt, status: 'sent', error: '', retryCount: 0, runningAt: undefined };
-  queue[activeIndex] = sentPrompt;
-
-  await addToHistory(sentPrompt, 'Success');
-  await chrome.storage.local.set({ queue });
-  updateBadge();
-  await publishQueueState();
-
-  if (opts.forced) console.warn('[Qprompter] Item marked sent via safety timeout.');
-  scheduleNext(currentPrompt, data.settings);
-}
-
-async function handlePromptFailed(error, tabId = null) {
-  const data = await chrome.storage.local.get(['status', 'queue', 'settings', 'currentTabId']);
-  if (!data.queue) return;
-  if (tabId != null && data.currentTabId != null && tabId !== data.currentTabId) return;
-
-  const queue       = data.queue || [];
-  const activeIndex = queue.findIndex(item => item.status === 'running');
-  if (activeIndex === -1) return;
-
-  chrome.alarms.clear(ALARM_SAFETY);
-
-  const currentPrompt  = queue[activeIndex];
-
-  if (data.settings?.retryFailed && (currentPrompt.retryCount || 0) < MAX_RETRY_ATTEMPTS) {
-    queue[activeIndex] = {
-      ...currentPrompt,
-      status: 'pending',
-      runningAt: undefined,
-      retryCount: (currentPrompt.retryCount || 0) + 1,
-      error
-    };
-    await chrome.storage.local.set({ queue });
-    updateBadge();
-    await publishQueueState({ lastError: `Retrying failed prompt: ${error || 'Unknown error'}` });
-    scheduleNext(currentPrompt, data.settings);
-    return;
-  }
-
-  const failedPrompt = { ...currentPrompt, status: 'failed', error };
-  queue[activeIndex] = failedPrompt;
-
-  await addToHistory(failedPrompt, 'Failed: ' + error);
-  await chrome.storage.local.set({ queue });
-  updateBadge();
-  await publishQueueState({ lastError: error || 'Prompt failed.' });
-  broadcastRuntimeMessage({ type: 'QUEUE_ERROR', message: error || 'Prompt failed.' });
-
-  if (data.settings) scheduleNext(currentPrompt, data.settings);
-}
-
-// ── Scheduler ──────────────────────────────────────────────────────────────
-// FIX: Hybrid scheduling — uses setTimeout for precise sub-minute delays
-// when the worker is active/kept alive, and chrome.alarms as a fail-safe backup.
-function scheduleNext(currentPrompt, settings) {
-  const rawDelay  = currentPrompt.delay != null ? currentPrompt.delay : (settings.defaultDelay || MIN_ALARM_DELAY_SEC);
-  const delayUnit = currentPrompt.delay != null ? currentPrompt.delayUnit : settings.defaultDelayUnit;
-  const delaySec  = delayUnit === 'minutes' ? rawDelay * 60 : rawDelay;
-  const safeSec   = Math.max(MIN_ALARM_DELAY_SEC, delaySec);
-  const delayMin  = safeSec / 60;
-
-  console.log(`[Qprompter] Next prompt in ${safeSec}s (alarm: ${delayMin.toFixed(4)} min).`);
-
-  if (nextPromptTimeout) {
-    clearTimeout(nextPromptTimeout);
-    nextPromptTimeout = null;
-  }
-
-  // Sub-minute precise scheduling fallback via setTimeout (runs if worker stays alive)
-  if (safeSec < 60) {
-    nextPromptTimeout = setTimeout(async () => {
-      chrome.alarms.clear(ALARM_NEXT);
-      const data = await chrome.storage.local.get(['status']);
-      if (data.status === 'RUNNING') {
-        await processNextPrompt();
-      }
-    }, safeSec * 1000);
-  }
-
-  chrome.alarms.clear(ALARM_NEXT, () => {
-    chrome.alarms.create(ALARM_NEXT, { delayInMinutes: delayMin });
-  });
-
-  const expectedRunTime = Date.now() + safeSec * 1000;
-  chrome.storage.local.set({ nextPromptTime: expectedRunTime });
-  queueState.timerDelay = safeSec * 1000;
-  persistQueueRunnerState().catch(() => {});
-}
-
-// ── Core prompt processor ──────────────────────────────────────────────────
-async function processNextPrompt() {
-  // Concurrency guard via session storage (survives SW sleep/wake).
-  if (await getLock()) {
-    console.log('[Qprompter] processNextPrompt skipped — lock held.');
-    return;
-  }
-  await setLock(true);
-
-  try {
-    const data = await chrome.storage.local.get(['status', 'queue', 'settings']);
-    if (data.status !== 'RUNNING') {
-      console.log('[Qprompter] Not RUNNING — aborting.');
+chrome.alarms.onAlarm.addListener(alarm => {
+  bootstrap().then(async () => {
+    if (alarm.name === WATCHDOG_ALARM) {
+      const results = await Promise.allSettled((await activeRunnerIds()).map(tabId => runnerFor(tabId).watchdog()));
+      for (const result of results) if (result.status === 'rejected') console.error('[Qprompter] Background check failed:', result.reason);
+      await syncKeepAlive();
       return;
     }
+    const prefix = [NEXT_ALARM, RESPONSE_ALARM].find(value => alarm.name.startsWith(value));
+    if (prefix) await runnerFor(Number(alarm.name.slice(prefix.length))).onAlarm(alarm.name);
+  }).catch(console.error);
+});
 
-    const queue = data.queue || [];
-
-    // ── Heal stuck "running" items before looking for pending ones ──────────
-    // If a "running" item has been in that state for more than STUCK_ITEM_MS it
-    // means a previous SW session died mid-injection. Reset it to "pending".
-    const now = Date.now();
-    let healed = false;
-    for (let i = 0; i < queue.length; i++) {
-      if (queue[i].status === 'running') {
-        const age = now - (queue[i].runningAt || 0);
-        if (age > STUCK_ITEM_MS) {
-          console.warn(`[Qprompter] Healing stuck item "${queue[i].text.substring(0, 40)}"`);
-          queue[i] = { ...queue[i], status: 'pending', runningAt: undefined };
-          healed = true;
-        }
-      }
-    }
-    if (healed) await chrome.storage.local.set({ queue });
-
-    const nextIndex = queue.findIndex(item => item.status === 'pending');
-    if (nextIndex === -1) {
-      await completeQueue(data.settings);
-      return;
-    }
-
-    const promptItem = queue[nextIndex];
-    const targetTab  = await getStoredTargetTab();
-
-    if (!targetTab) {
-      if (data.settings?.pauseNoTab) {
-        await pauseAutomation({ clearTarget: true });
-        await publishQueueState({ targetTabId: null, lastError: 'The bound AI chat tab is no longer available.' });
-        broadcastRuntimeMessage({ type: 'QUEUE_ERROR', message: 'The bound AI chat tab is no longer available. Open the desired AI tab and resume from that tab.' });
-        showSystemNotification(
-          'Qprompter Paused',
-          'The bound AI chat tab is no longer available. Open the desired AI tab and resume from that tab.'
-        );
-      } else {
-        // Retry via alarm (not setTimeout) so the SW can sleep between now and retry.
-        chrome.alarms.create(ALARM_RETRY_TAB, { delayInMinutes: MIN_ALARM_DELAY_SEC / 60 });
-      }
-      return;
-    }
-
-    // Update session state for webRequest tracking.
-    await setRequests(0);
-    await chrome.storage.local.set({
-      currentTabId:      targetTab.id,
-      isNetworkStreaming: false
-    });
-    queueState.targetTabId = targetTab.id;
-
-    // Keep the SW alive during injection when background mode is enabled.
-    if (data.settings?.enableBackgroundMode !== false) {
-      await startKeepAlive();
-    }
-
-    // Mark item as running with a timestamp so we can detect stuck items.
-    queue[nextIndex] = { ...promptItem, status: 'running', runningAt: Date.now() };
-    await chrome.storage.local.set({ queue, nextPromptTime: null });
-    updateBadge();
-    await publishQueueState({ targetTabId: targetTab.id, lastError: '' });
-    broadcastRuntimeMessage({ type: 'PROMPT_FIRED', index: nextIndex, prompt: promptItem.text || '' });
-
-    // ── Inject content script ────────────────────────────────────────────────
-    try {
-      try {
-        await chrome.scripting.executeScript({ target: { tabId: targetTab.id }, files: ['content.js'] });
-      } catch (injErr) {
-        // Content script already present — ignore duplicate injection error.
-        console.log('[Qprompter] CS already present:', injErr.message);
-      }
-
-      const response = await sendPromptPayloadWithBackoff(targetTab.id, {
-        action:       'SEND_PROMPT_PAYLOAD',
-        text:         promptItem.text,
-        waitResponse: data.settings.waitResponse,
-        imageMode:    promptItem.imageMode,
-        autoScroll:   data.settings.autoScroll
-      });
-
-      if (!response?.success) {
-        await handlePromptFailed(response?.error ?? 'Unknown injection error');
-        return;
-      }
-
-      if (response.warning === 'image_tool_not_found') {
-        showSystemNotification(
-          'Qprompter - Image Mode',
-          'Could not activate the image tool on ChatGPT. The prompt was sent as plain text.'
-        );
-      }
-
-      console.log('[Qprompter] Prompt injected successfully.');
-
-      if (data.settings.waitResponse) {
-        // Set a safety alarm — if the content script never signals completion
-        // (page crash, SW death, slow model) we force-advance after the timeout.
-        chrome.alarms.create(ALARM_SAFETY, { delayInMinutes: SAFETY_TIMEOUT_MIN });
-        console.log(`[Qprompter] Safety alarm set for ${SAFETY_TIMEOUT_MIN} min.`);
-        // Queue advancement will happen via handleGenerationComplete() or
-        // the safety alarm — do NOT call scheduleNext() here.
-      } else {
-        // Not waiting for response — mark sent immediately and schedule next.
-        const updatedQueue = queue.slice();
-        updatedQueue[nextIndex] = { ...updatedQueue[nextIndex], status: 'sent', error: '', retryCount: 0, runningAt: undefined };
-        await chrome.storage.local.set({ queue: updatedQueue });
-        await addToHistory(promptItem, 'Success');
-        await publishQueueState();
-        scheduleNext(promptItem, data.settings);
-      }
-    } catch (err) {
-      console.error('[Qprompter] Injection error:', err.message);
-      await handlePromptFailed('Automation error: ' + err.message);
-    }
-  } finally {
-    // Always release the lock so the next alarm can proceed.
-    await setLock(false);
-  }
+const STREAM_PATTERNS = ['conversation', 'completion', 'stream', 'batchexecute', 'backend-api', 'v1/chat', 'trpc'];
+function networkEvent(active) {
+  return details => {
+    if (details.tabId < 0 || !STREAM_PATTERNS.some(pattern => details.url.toLowerCase().includes(pattern))) return;
+    bootstrap().then(() => runnerFor(details.tabId).network(details, active)).catch(() => {});
+  };
+}
+if (chrome.webRequest) {
+  chrome.webRequest.onBeforeRequest.addListener(networkEvent(true), { urls: WEB_REQUEST_URLS });
+  chrome.webRequest.onCompleted.addListener(networkEvent(false), { urls: WEB_REQUEST_URLS });
+  chrome.webRequest.onErrorOccurred.addListener(networkEvent(false), { urls: WEB_REQUEST_URLS });
 }
 
-// ── Promise-wrapped sendMessage with timeout ───────────────────────────────
-async function sendPromptPayloadWithBackoff(tabId, payload) {
-  let lastError = null;
-
-  for (let index = 0; index < INJECTION_BACKOFF_DELAYS_MS.length; index++) {
-    const attempt = index + 1;
-    const delayMs = INJECTION_BACKOFF_DELAYS_MS[index];
-    await sleep(delayMs);
-
-    try {
-      const response = await sendMessageWithTimeout(tabId, payload, DISPATCH_TIMEOUT_MS);
-      if (response?.success) {
-        if (attempt > 1) console.log(`[Qprompter] Prompt dispatch succeeded on attempt ${attempt}.`);
-        return response;
-      }
-      lastError = new Error(response?.error || 'Unknown injection error');
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
-    }
-
-    console.warn(
-      `[Qprompter] Prompt dispatch attempt ${attempt} failed after ${delayMs}ms backoff: ${lastError.message}`
-    );
-  }
-
-  return { success: false, error: lastError?.message || 'Unknown injection error' };
+async function loadTemplateCatalog() {
+  const { templateLibrary } = await chrome.storage.local.get(['templateLibrary']);
+  return libraryCatalog(readTemplateLibrary(templateLibrary));
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function trimMarketplacePrompt(prompt) {
+  return { id: prompt.id, name: prompt.name, description: prompt.description,
+    category: prompt.category, tags: prompt.tags || [], variables: templateVariables(prompt.prompt),
+    favorite: prompt.favorite, custom: prompt.custom };
 }
 
-function sendMessageWithTimeout(tabId, payload, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`sendMessage to tab ${tabId} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+async function marketplaceStatusPayload() {
+  const prompts = await loadTemplateCatalog();
+  const categoryCounts = prompts.reduce((counts, prompt) => {
+    counts[prompt.category] = (counts[prompt.category] || 0) + 1;
+    return counts;
+  }, {});
+  return { type: 'MARKETPLACE_STATUS_RESPONSE', ready: true, totalPrompts: prompts.length, categoryCounts };
+}
 
-    chrome.tabs.sendMessage(tabId, payload, (res) => {
-      clearTimeout(timer);
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-      } else {
-        resolve(res);
-      }
-    });
+async function initMarketplace() { return marketplaceStatusPayload(); }
+
+async function getMarketplaceResults(category = 'all', scope = 'all') {
+  return searchMarketplace('', category, scope);
+}
+
+async function searchMarketplace(query = '', category = 'all', scope = 'all') {
+  const prompts = await loadTemplateCatalog();
+  const filtered = findTemplates(prompts, { query, category, scope });
+  return { type: 'MARKETPLACE_RESULTS', prompts: filtered.map(trimMarketplacePrompt), total: prompts.length,
+    filtered: filtered.length, categoryCounts: prompts.reduce((counts, prompt) => {
+      counts[prompt.category] = (counts[prompt.category] || 0) + 1; return counts;
+    }, {}) };
+}
+
+async function getMarketplacePrompt(id) {
+  return { type: 'MARKETPLACE_DETAIL', prompt: (await loadTemplateCatalog()).find(prompt => prompt.id === id) || null };
+}
+
+function changeMarketplace(change) {
+  return serializeSharedWrite(async () => {
+    const { templateLibrary } = await chrome.storage.local.get(['templateLibrary']);
+    const next = changeTemplateLibrary(templateLibrary, change);
+    await chrome.storage.local.set({ templateLibrary: next });
+    return { status: 'updated', id: change?.operation === 'save' ? change.id || next.customTemplates[0].id : change.id };
   });
 }
 
-function sendTabMessageNoop(tabId, payload) {
-  try {
-    chrome.tabs.sendMessage(tabId, payload, () => void chrome.runtime.lastError);
-  } catch (_) {}
-}
-
-// ── Tab finder ────────────────────────────────────────────────────────────
-const AI_HOSTS = [
-  'chatgpt.com', 'chat.openai.com', 'claude.ai',
-  'gemini.google.com', 'bard.google.com',
-  'copilot.microsoft.com', 'www.bing.com', 'poe.com', 'character.ai',
-  'grok.com', 'perplexity.ai', 'deepseek.com', 'mistral.ai'
-];
-
-function hostnameMatches(hostname, allowedHosts) {
-  const normalized = String(hostname || '').toLowerCase();
-  return allowedHosts.some(host => normalized === host || normalized.endsWith(`.${host}`));
-}
-
-function tabUrlMatchesSupportedHost(url) {
-  try {
-    return hostnameMatches(new URL(url).hostname, AI_HOSTS);
-  } catch (_) {
-    return false;
-  }
-}
-
-function isSupportedAITab(tab) {
-  return !!(tab && tab.id != null && tab.url && tabUrlMatchesSupportedHost(tab.url));
-}
-
-async function findActiveSupportedAITab() {
-  const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  const activeTab = activeTabs.find(isSupportedAITab);
-  if (activeTab) return activeTab;
-
-  const currentWindowTabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  return currentWindowTabs.find(isSupportedAITab) || null;
-}
-
-async function getStoredTargetTab(boundTabId = null) {
-  const targetTabId = boundTabId ?? (await chrome.storage.local.get(['currentTabId'])).currentTabId;
-  if (targetTabId == null) return null;
-
-  try {
-    let tab = await chrome.tabs.get(targetTabId);
-    if (!tab) return null;
-
-    // Detect and wake up discarded tabs (Chrome Memory Saver)
-    if (tab.discarded) {
-      console.warn(`[Qprompter] Target AI tab ${targetTabId} is discarded. Waking it up.`);
-      await chrome.tabs.reload(targetTabId);
-      
-      // Wait for the tab to reload and complete loading
-      let loaded = false;
-      for (let i = 0; i < 20; i++) {
-        await sleep(500);
-        tab = await chrome.tabs.get(targetTabId);
-        if (!tab.discarded && tab.status === 'complete') {
-          loaded = true;
-          break;
-        }
-      }
-      if (!loaded) {
-        console.error(`[Qprompter] Failed to revive discarded tab ${targetTabId}`);
-        return null;
-      }
-      console.log(`[Qprompter] Discarded tab ${targetTabId} successfully revived.`);
-    }
-
-    return isSupportedAITab(tab) ? tab : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-// ── History ────────────────────────────────────────────────────────────────
-async function addToHistory(promptItem, statusLabel) {
-  const data    = await chrome.storage.local.get(['history']);
-  const history = data.history || [];
-  const isSuccess = statusLabel.startsWith('Success');
-  let errorMsg = promptItem.error || '';
-  if (!isSuccess && !errorMsg && statusLabel.startsWith('Failed:')) {
-    errorMsg = statusLabel.replace(/^Failed:\s*/, '');
-  }
-  history.unshift({
-    id:        Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
-    text:      promptItem.text,
-    timestamp: new Date().toISOString(),
-    status:    isSuccess ? 'sent' : 'failed',
-    error:     errorMsg,
-    delay:     promptItem.delay,
-    delayUnit: promptItem.delayUnit,
-    imageMode: promptItem.imageMode || false
-  });
-  await chrome.storage.local.set({ history: history.slice(0, 1000) });
-}
-
-// ── Queue completion ───────────────────────────────────────────────────────
-async function completeQueue(settings) {
-  await clearAllAlarms();
-  await setLock(false);
-  await setRequests(0);
-  await chrome.storage.local.set({
-    status: 'COMPLETE',
-    nextPromptTime: null,
-    currentTabId: null,
-    isNetworkStreaming: false
-  });
-  updateBadge();
-  await publishQueueState({ targetTabId: null });
-  broadcastRuntimeMessage({ type: 'QUEUE_COMPLETE' });
-  console.log('[Qprompter] All prompts complete.');
-
-  // Stop background wakeups; the SW may now naturally idle.
-  await stopKeepAlive();
-
-  if (settings?.showNotification) {
-    showSystemNotification('Qprompter — Queue Finished!', 'All prompts have been processed.');
-  }
-  if (settings?.clearOnComplete) {
-    await chrome.storage.local.set({ queue: [] });
-  }
-}
-
-// ── Alarms helper ─────────────────────────────────────────────────────────
-function clearAllAlarms() {
-  if (nextPromptTimeout) {
-    clearTimeout(nextPromptTimeout);
-    nextPromptTimeout = null;
-  }
-  return new Promise(resolve => {
-    chrome.alarms.clearAll(() => resolve());
-  });
-}
-
-// ── Badge ──────────────────────────────────────────────────────────────────
-async function updateBadge() {
-  const data   = await chrome.storage.local.get(['status']);
-  const status = data.status || 'IDLE';
-
-  if (status === 'RUNNING') {
-    chrome.action.setBadgeText({ text: '▶' });
-    chrome.action.setBadgeBackgroundColor({ color: '#4CAF82' });
-  } else if (status === 'PAUSED') {
-    chrome.action.setBadgeText({ text: '⏸' });
-    chrome.action.setBadgeBackgroundColor({ color: '#D9A94A' });
-  } else {
-    chrome.action.setBadgeText({ text: '' });
-  }
-}
-
-// ── Notifications ──────────────────────────────────────────────────────────
-function showSystemNotification(title, message) {
-  chrome.notifications.create({
-    type: 'basic', iconUrl: 'icons/icon128.png', title, message, priority: 2
-  });
-}
-
-// ── Initial library ────────────────────────────────────────────────────────
 function getInitialLibrary() {
   return [
     { id:'lib1', title:'Blog Post Outline',       category:'Marketing',   text:'Create a detailed blog post outline about {topic} with sub-headings, key takeaways, and SEO keyword targets.' },
@@ -1238,183 +371,14 @@ function getInitialLibrary() {
   ];
 }
 
-// ══════════════════════════════════════════════════════════════════════════
-// Offscreen Document Lifecycle
-// ══════════════════════════════════════════════════════════════════════════
-// The offscreen document holds a silent AudioContext that prevents Chrome
-// from terminating it, which in turn keeps the service worker alive.
-// Additionally, the offscreen script pings us every 20 s (OFFSCREEN_HEARTBEAT)
-// so the SW event loop stays active between alarm firings.
-//
-// We also keep the periodic ALARM_KEEPALIVE (1 min) as a belt-and-suspenders
-// fallback — if the offscreen doc somehow dies, the alarm still wakes us.
-//
-// chrome.offscreen requires Chrome 109+; our manifest already sets minimum 116.
-
-const OFFSCREEN_URL = 'offscreen.html';
-
-async function isOffscreenDocumentOpen() {
-  // chrome.offscreen.hasDocument() — available Chrome 116+ (our minimum).
+// Retire old heartbeat documents after an update; scheduling no longer
+// depends on audio playback, autoplay permission, or a permanently awake worker.
+async function retireLegacyKeepAlive() {
+  await chrome.alarms.clear('qprompter:keepalive');
+  await chrome.alarms.clear('keepAlive');
   try {
-    return await chrome.offscreen.hasDocument();
-  } catch (err) {
-    // Fallback for older Chrome builds that lack hasDocument():
-    // query runtime contexts for our offscreen URL.
-    try {
-      const contexts = await chrome.runtime.getContexts({
-        contextTypes: ['OFFSCREEN_DOCUMENT'],
-        documentUrls: [chrome.runtime.getURL(OFFSCREEN_URL)]
-      });
-      return contexts.length > 0;
-    } catch (_) {
-      return false;
-    }
+    if (await chrome.offscreen?.hasDocument()) await chrome.offscreen.closeDocument();
+  } catch (error) {
+    console.warn('[Qprompter] Could not close legacy offscreen document:', error.message);
   }
-}
-
-async function startKeepAlive() {
-  // 1. Start the periodic alarm fallback.
-  try {
-    chrome.alarms.create(ALARM_KEEPALIVE, { periodInMinutes: 1 });
-  } catch (err) {
-    console.error('[Qprompter] Failed to create keepalive alarm:', err.message);
-  }
-
-  // 2. Create the offscreen document if not already open.
-  try {
-    if (await isOffscreenDocumentOpen()) {
-      console.log('[Qprompter] Offscreen document already active — skipping creation.');
-      return;
-    }
-    await chrome.offscreen.createDocument({
-      url: OFFSCREEN_URL,
-      reasons: [chrome.offscreen.Reason.AUDIO_PLAYBACK],
-      justification: 'Keep service worker alive during active queue execution via silent audio context.'
-    });
-    console.log('[Qprompter] Offscreen document created — SW will stay alive.');
-  } catch (err) {
-    // "Only a single offscreen document may be created" — already open, safe to ignore.
-    if (err.message && err.message.includes('single offscreen')) {
-      console.log('[Qprompter] Offscreen document already exists (race).');
-    } else {
-      console.error('[Qprompter] Failed to create offscreen document:', err.message);
-    }
-  }
-}
-
-async function stopKeepAlive() {
-  // 1. Clear the alarm fallback.
-  try {
-    chrome.alarms.clear(ALARM_KEEPALIVE);
-  } catch (err) {
-    console.error('[Qprompter] Failed to clear keepalive alarm:', err.message);
-  }
-
-  // 2. Close the offscreen document.
-  try {
-    if (await isOffscreenDocumentOpen()) {
-      await chrome.offscreen.closeDocument();
-      console.log('[Qprompter] Offscreen document closed — SW may now idle normally.');
-    }
-  } catch (err) {
-    console.error('[Qprompter] Failed to close offscreen document:', err.message);
-  }
-}
-
-// ══════════════════════════════════════════════════════════════════════════
-// WebRequest Interceptors — streaming state for content-script observer
-// ══════════════════════════════════════════════════════════════════════════
-
-const STREAM_PATTERNS = ['conversation','completion','stream','batchexecute','backend-api','v1/chat','trpc'];
-const STREAM_HOSTS    = AI_HOSTS;
-const WEB_REQUEST_URLS = [
-  'https://chatgpt.com/*',
-  'https://chat.openai.com/*',
-  'https://claude.ai/*',
-  'https://gemini.google.com/*',
-  'https://bard.google.com/*',
-  'https://copilot.microsoft.com/*',
-  'https://www.bing.com/*',
-  'https://poe.com/*',
-  'https://character.ai/*',
-  'https://grok.com/*',
-  'https://perplexity.ai/*',
-  'https://deepseek.com/*',
-  'https://mistral.ai/*'
-];
-
-function isAIStreamUrl(url) {
-  try {
-    const obj   = new URL(url);
-    const lower = url.toLowerCase();
-    return hostnameMatches(obj.hostname, STREAM_HOSTS) &&
-           STREAM_PATTERNS.some(p => lower.includes(p));
-  } catch (_) { return false; }
-}
-
-// targetTabId is read fresh from session/local storage on each webRequest
-// event rather than cached in a module-level variable, which can be stale
-// after a SW restart.
-async function getCurrentTargetTabId() {
-  return cachedTargetTabId;
-}
-
-chrome.tabs.onRemoved.addListener(async (tabId) => {
-  const data = await chrome.storage.local.get(['status', 'currentTabId']);
-  if (data.status === 'RUNNING' && data.currentTabId === tabId) {
-    await pauseAutomation({ clearTarget: true });
-    const message = 'The bound AI tab was closed. Open the desired AI tab and resume from that tab.';
-    await publishQueueState({ targetTabId: null, lastError: message });
-    broadcastRuntimeMessage({ type: 'QUEUE_ERROR', message });
-    showSystemNotification('Qprompter Paused', message);
-  }
-});
-
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
-  if (!changeInfo.url) return;
-  const data = await chrome.storage.local.get(['status', 'currentTabId']);
-  if (data.status === 'RUNNING' && data.currentTabId === tabId && !tabUrlMatchesSupportedHost(changeInfo.url)) {
-    await pauseAutomation({ clearTarget: true });
-    const message = 'The bound AI tab navigated away from a supported AI platform. Open the desired AI tab and resume from that tab.';
-    await publishQueueState({ targetTabId: null, lastError: message });
-    broadcastRuntimeMessage({ type: 'QUEUE_ERROR', message });
-    showSystemNotification('Qprompter Paused', message);
-  }
-});
-
-if (chrome.webRequest) {
-  chrome.webRequest.onBeforeRequest.addListener(async (details) => {
-    try {
-      const tabId = await getCurrentTargetTabId();
-      if (!tabId || details.tabId !== tabId) return;
-      if (!isAIStreamUrl(details.url)) return;
-
-      const count = getRequests() + 1;
-      setRequests(count);
-      if (!localIsNetworkStreaming) {
-        await chrome.storage.local.set({ isNetworkStreaming: true });
-      }
-      sendTabMessageNoop(tabId, { action: 'UPDATE_NETWORK_STREAM_STATUS', isNetworkStreaming: true });
-    } catch (_) {}
-  }, { urls: WEB_REQUEST_URLS });
-
-  const onStreamEnd = async (details) => {
-    try {
-      const tabId = await getCurrentTargetTabId();
-      if (!tabId || details.tabId !== tabId) return;
-      if (!isAIStreamUrl(details.url)) return;
-
-      let count = getRequests();
-      if (count > 0) count--;
-      setRequests(count);
-      const streaming = count > 0;
-      if (localIsNetworkStreaming !== streaming) {
-        await chrome.storage.local.set({ isNetworkStreaming: streaming });
-      }
-      sendTabMessageNoop(tabId, { action: 'UPDATE_NETWORK_STREAM_STATUS', isNetworkStreaming: streaming });
-    } catch (_) {}
-  };
-
-  chrome.webRequest.onCompleted.addListener(onStreamEnd, { urls: WEB_REQUEST_URLS });
-  chrome.webRequest.onErrorOccurred.addListener(onStreamEnd, { urls: WEB_REQUEST_URLS });
 }

@@ -1,125 +1,119 @@
 # Qprompter — AI Workflow Automation Studio
 
-> **QUEUE. AUTOMATE. AVOID HEADACHES.**
+Queue prompts and run them sequentially in an AI chat tab using a Chrome Manifest V3 extension.
 
-Qprompter is a power-user Chrome MV3 browser extension designed to queue multiple prompts and auto-dispatch them across generative AI chat platforms (including ChatGPT, Claude, and Gemini) sequentially. It handles prompt submission, monitors the AI response in real-time, waits for the generation to complete, and automatically triggers the next prompt in the queue after a configurable gap delay.
+## Tab ownership
 
----
+- Each supported AI tab has its own side panel, queue, history, progress, and alarms.
+- Opening Qprompter in tab A does not open its panel in tab B. Return to tab A to see its panel again.
+- Tabs can run independent queues concurrently. Switching tabs or closing the panel does not pause automation.
+- Templates, preferences, and theme are shared across tabs.
+- A conversation change pauses the queue. Resume asks the user to confirm the new conversation before sending remaining prompts. An interrupted in-flight item is marked failed for review rather than automatically resent.
+- Initial ChatGPT, Claude, Gemini, and Grok draft-to-conversation URL assignment continues automatically when the submitted user message can be verified. Missing evidence or navigation by the user requires confirmation before remaining prompts can run.
+- Closing a tab or restarting the browser saves its queue. Use **Settings → Saved queues** to restore or delete archived work. Archives also retain history from queues cleared on completion. Old browser tab IDs are never silently rebound.
 
-## 📖 Context
+## Install QPrompter 1.5.0
 
-Generative AI chat models have transformed daily workflows, but running complex, multi-step prompts remains a slow, manual chore. Developers, data analysts, researchers, and creators frequently find themselves trapped in a cycle of:
-1. Copy-pasting prompt 1.
-2. Waiting for the response to finish.
-3. Copy-pasting prompt 2.
-4. Waiting again.
+[Download the extension ZIP](https://github.com/sachinsplanet/qprompter/raw/refs/heads/main/dist/qprompter-1.5.0.zip), extract it, and open `chrome://extensions` in desktop Chrome. Enable **Developer mode**, choose **Load unpacked**, and select the extracted folder containing `manifest.json`.
 
-Qprompter turns these manual chat interfaces into automated execution pipelines. By running directly in the browser as an extension, it bridges the gap between raw API scripts (which are expensive and lack the rich web interface features of ChatGPT/Claude/Gemini) and manual input. Users can compose, reorder, import, and run prompt queues directly in their existing chat tabs.
+## Development setup
 
----
+The extension runs directly from these files. Node.js and npm are needed only for the developer test suite.
 
-## 🚀 Features
+1. Use desktop Chrome 120 or newer.
+2. Open `chrome://extensions` and enable **Developer mode**.
+3. Select **Load unpacked** and choose this repository directory.
+4. Pin Qprompter, then open a supported AI chat website and sign in.
+5. Click the toolbar icon to open Qprompter for that tab.
+6. Add prompts, choose the gap and response-wait setting, then press **Start**.
 
-### 1. Interactive Queue Management
-*   **Drag-and-Drop Reordering:** Easily prioritize prompts in the queue via mouse dragging or simple arrow buttons.
-*   **In-Place Editing:** Double-click or click the edit icon to refine prompt text inside the queue card.
-*   **Gap Customization:** Set custom delay timers (in seconds or minutes) per prompt or globally.
-*   **Double-Confirm Clear:** Protection against accidental queue clears via a click-to-confirm warning indicator.
+After changing the source, reload Qprompter on the Extensions page and refresh AI tabs to replace old content-script contexts.
 
-### 2. Smart Response Waiter
-*   Detects when the AI platform starts and stops streaming responses (via network request interceptors and page DOM MutationObservers).
-*   Holds the prompt queue until the response generation is 100% complete before firing the delay timer for the next prompt.
+### Manual tab-isolation check
 
-### 3. Creative Image Builder (Image Mode)
-*   Provides inspiration presets (e.g. Product Shot, 3D Render, Anime Poster).
-*   Enforces "Image Mode" syntax rewriting (stripping instructions like "generate", "create an image of", adding structural keywords like "8k resolution, balanced lighting") and automatically schedules dispatches to generative image interfaces.
+1. Open ChatGPT in tab A and Claude or a second ChatGPT conversation in tab B.
+2. Open Qprompter in A, add two distinct prompts, and enable Smart Response Waiter.
+3. Switch to B: A's panel should disappear. Open Qprompter in B: its queue should be separate.
+4. Start both queues; switch between A and B. Each should keep its own progress and target.
+5. Pause A: B should continue.
+6. While A has remaining prompts, navigate A to another conversation. A should pause and ask for confirmation on Resume.
+7. Close a tab with queued work. Restore it from Saved queues in another tab.
+8. Repeat with worker DevTools closed so inspection does not mask worker suspension.
 
-### 4. Redesigned Templates Library
-*   **Minimalist Scannable Layout:** A premium, space-efficient list layout in the Sidepanel and Popup featuring dynamic category-specific pastel SVG icons (Writing, Marketing, Social, Coding, Data, Business, and Image Generation).
-*   **Inline Monospace Code Preview:** Clicking any template expands details inline with a beautifully-spaced monospace block and custom scrollbar for immediate prompt inspection.
-*   **Dynamic Variable Customization Form:** Instantly parses placeholder tokens (e.g., `{topic}`, `{audience}`) and builds a customized variable input form dynamically.
-*   **Smart Scroll Handling & Viewport Alignment:** Automatically aligns the UI dynamically via smooth scroll transitions to ensure forms are perfectly positioned without viewport clipping or scrolling overflow issues.
+## Files and execution
 
-### 5. Persistent Running States
-*   **Background Execution:** Allows users to close the extension popup, switch tabs, or minimize the browser while the automation executes reliably.
-*   **Self-Healing Recovery:** If the service worker is restarted by Chrome or the browser startup executes, the runner state heals stuck items and resumes the queue.
+| File | Responsibility |
+|---|---|
+| `manifest.json` | Manifest V3 configuration, permissions, side panel, shortcut |
+| `background.js` | Tab-specific panel configuration, message routing, marketplace, shared watchdog |
+| `tab-runner.js` | One isolated runner per tab, queue controls, dispatch IDs, scheduling, recovery |
+| `tab-state.js` | Scoped storage keys, shared archive writes, conversation identity |
+| `backup.js` | Validate current and legacy exports, recover interrupted items, merge saved queues |
+| `page-probe.js` | Worker-injected response snapshots, independent of page intervals |
+| `studio.css` | Shared charcoal theme and responsive interface styling |
+| `sidepanel.html/css/js` | Main side-panel interface |
+| `popup.html/css/js` | Alternate interface, loading the same controller as the side panel |
+| `content.js` | Input insertion, submission, response observer, tab-local network signals |
+| `prompts-library.js` | 100 bundled templates in 10 categories |
+| `template-library.js` | Search, variables, favorites, personal templates and restore validation |
+| `offscreen.html/js` | Inactive legacy entry points retained for updates |
+| `icons/` | Packaged extension icons |
 
----
+The panel URL includes its owning tab ID. The interface never retargets a queue by querying the newly active tab when Start is pressed. Worker routing checks that message tab IDs agree with the panel URL; content-script messages use the browser-provided sender tab.
 
-## 🛠️ Issues Solved by Qprompter
+Queue and history keys have the form `qprompter:tab:<id>:<field>`. Each runner has its own mutation chain, submission guard, next-prompt alarm, response-timeout alarm, and request tracking. Completion messages include both prompt and dispatch IDs so stale events cannot advance another run. Pausing retains the current in-flight response rather than resetting it to pending.
 
-Building a stable automation runner within a Manifest V3 (MV3) Chrome Extension environment presents severe architectural obstacles. Qprompter successfully solves the following engineering challenges:
+Legacy global queue data is migrated once into its original bound tab when available, or the first initialized panel otherwise. Original legacy data remains stored as a backup.
 
-### 1. MV3 Service Worker 30-Second Inactivity Termination
-*   **The Problem:** Manifest V3 background service workers are terminated by the browser after ~30 seconds of event inactivity. If a prompt's generation takes 45 seconds, the background script dies, freezing the queue.
-*   **The Solution:** Implements a three-layer keep-alive persistence mechanism:
-    1.  **Offscreen Document (Primary):** Starts an offscreen document holding a silent `AudioContext` playing a dummy oscillator at `gain = 0`. Because Chrome treats active audio playbacks as important active user work, the offscreen document is protected from garbage collection, keeping the parent Service Worker alive.
-    2.  **Heartbeat Ping:** The offscreen script pings the service worker every 20 seconds (`OFFSCREEN_HEARTBEAT`), keeping the service worker event loop hot.
-    3.  **chrome.alarms (Fallback):** Schedules all delayed dispatches via alarms rather than `setTimeout` to ensure the SW is revived even if it does go to sleep.
+### Background execution
 
-### 2. Chrome Memory Saver / Background Tab Discarding
-*   **The Problem:** Chrome's Memory Saver aggressively suspends and "discards" background tabs. If the target AI tab gets discarded, prompt injection fails.
-*   **The Solution:** The background runner monitors `tab.discarded` state inside `getStoredTargetTab()`. If the tab is discarded, Qprompter initiates an automatic revival sequence using `chrome.tabs.reload(tabId)` to wake up the tab in the background without stealing the user's active window focus.
+The worker schedules a 30-second watchdog alarm while queues run or a paused queue still awaits an in-flight response. It reads persisted state to recover lost dispatch alarms and inspects response progress in the original tab. Stable response snapshots let it advance even when hidden-page intervals fail to send a completion message. Existing alarms keep their deadlines instead of being reset on every worker wake.
 
-### 3. Autoplay Policies on Silent Audio
-*   **The Problem:** Chrome's Autoplay Policy suspends the `AudioContext` inside offscreen documents if initialized without a direct user gesture.
-*   **The Solution:** The offscreen runner detects `suspended` states on load and programmatically invokes `.resume()`. Under `Reason.AUDIO_PLAYBACK` offscreen guidelines, this bypasses the gesture requirement and forces the context to enter a `running` state.
+While **Protect Background Tabs** is enabled, running tabs are marked non-discardable. Their original setting is restored after work stops. Neither progress checking nor recovery activates a tab or steals focus. Frozen tabs pause with a message asking the user to open the tab and resume.
 
-### 4. Obsolete Tab IDs across Browser Sessions
-*   **The Problem:** Tab IDs are dynamically generated by Chrome. If the browser is restarted, any previously stored `currentTabId` references obsolete numbers, causing phantom errors.
-*   **The Solution:** Registering a listener on `chrome.runtime.onStartup` to purge `currentTabId` to `null` and resetting runner targeting.
+No silent audio or permanently awake worker is required. Updating an extension can invalidate old content listeners; a versioned connection check replaces those listeners before the next dispatch. Slow generation starts are allowed rather than failing after 18 seconds.
 
-### 5. Multi-Tab Clashing (Locked Tab-Binding)
-*   **The Problem:** If a user has multiple AI platform tabs open, the automation could clash, sending prompts to the wrong active window.
-*   **The Solution:** Establishes a locked **Bound Tab Model**. Once the queue starts, the active tab's ID is locked into storage. The extension visualizes this targeting with a live header banner showing the exact target (e.g. `Queue running on: Claude - Code Review`), and all runtime dispatches are isolated to that tab. If that specific tab closes, the runner pauses immediately.
+## Template library
 
-### 6. Invalidated Extension Context Protection
-*   **The Problem:** In MV3, background service worker recycles can cause injected content scripts to throw "Extension context invalidated" errors and crash when attempting keep-alive port communication.
-*   **The Solution:** Guards keep-alive reconnect cycles using dynamic `chrome.runtime?.id` checks. If context invalidation is detected, the runner silently suspends reconnect requests to prevent browser console pollution.
+Open **Library** to browse 100 templates, filter by category, or search by a task, topic or tag. Search accepts prefixes and familiar terms such as “CV” or “reels”. Cards show the purpose and the number of fields to customize.
 
-### 7. Send Button Sync & Race Conditions
-*   **The Problem:** Submission latency or slow UI state changes on the target platform could result in clicking the "Send" button before it becomes active/enabled.
-*   **The Solution:** Implements a programmatic polling selector loop (up to 3 seconds with 100ms ticks) that monitors the target send button's visibility and enabled/active states, ensuring it is ready before submitting.
+- Use the star to keep a template in **Favorites**.
+- Open a card to read or copy its complete prompt. **Customize template** accepts multiline source material and shows the resulting prompt as you type. You can copy the filled prompt or add it to the owning tab’s queue.
+- Choose **New template** to save your own prompt with a name, category, description and tags. Reusable fields use braces, such as `{topic}` or `{notes}`.
+- **Save a copy** opens a bundled template for personal editing. Your copies are available under **My templates**, with Edit and Delete controls.
+- Favorites and personal templates are stored locally and shared across your extension views. Backups include them. Restore merges personal templates and retains both versions when the same ID has different content.
 
-### 8. Dynamic ChatGPT Image Mode Integration
-*   **The Problem:** Changing UI patterns in ChatGPT break static selector chains when the runner needs to click the image tool attachment button prior to submitting image prompts.
-*   **The Solution:** Combines a multi-layered attach button selector fallback stack (supporting data-testids, ARIA labels, form scan fallbacks, and dropdown options) with short-lived dropdown presence polling to dynamically activate ChatGPT's Image Mode.
+## Checks
 
----
+From the repository root, use Node.js 24 or newer to run all product checks. jsdom is a test-only dependency. The Chrome API and AI pages are simulated.
 
-## 📐 Architecture Overview
-
-```
-                        ┌────────────────────────┐
-                        │      popup.html/js     │  ◄─── User configures queue
-                        └───────────┬────────────┘
-                                    │ (runtime messages)
-                                    ▼
-  ┌──────────────────────────────────────────────────────────────────┐
-  │                    background.js (Service Worker)                │
-  │                                                                  │
-  │  - Holds execution queue state & handles persistent alarms.      │
-  │  - Manages tab-binding locks.                                   │
-  │  - Spins up offscreen doc & handles heartbeats.                  │
-  └─────────────┬───────────────────────────▲────────────────────────┘
-                │                           │
-   (Injects /   │                           │ (Heartbeat ping /
-    dispatches) │                           │  keeps SW hot)
-                ▼                           │
-   ┌──────────────────────────┐    ┌────────┴─────────────────┐
-   │       content.js         │    │     offscreen.html/js    │
-   │                          │    │                          │
-   │ Injected into target tab.│    │ Runs silent AudioContext │
-   │ Handles input selection, │    │ to lock service worker   │
-   │ click automation, and    │    │ in active memory state.  │
-   │ completes generation.    │    └──────────────────────────┘
-   └──────────────────────────┘
+```bash
+npm install --prefix tests
+npm --prefix tests test
 ```
 
----
+The control inventory, provider coverage and remaining live checks are in the [product audit](PRODUCT-AUDIT.md).
 
-## 💻 Tech Stack
-*   **Extension Format:** Manifest V3 (MV3)
-*   **Languages:** Vanilla HTML5, Vanilla CSS3 (custom CSS variables, dark/light themes), Vanilla Javascript (ES6+)
-*   **Apis Used:** `chrome.storage.local`, `chrome.storage.session`, `chrome.scripting`, `chrome.tabs`, `chrome.alarms`, `chrome.offscreen`, `chrome.notifications`, `chrome.webRequest`
-*   **External Assets:** Lucide Icons (CDN)
+## Packaging
+
+Run these commands from the project root to build the audited version.
+
+```bash
+mkdir -p dist
+zip -X -FS -r dist/qprompter-1.5.0.zip \
+  manifest.json background.js tab-runner.js tab-state.js backup.js page-probe.js content.js \
+  prompts-library.js template-library.js studio.css sidepanel.html sidepanel.css sidepanel.js \
+  popup.html popup.css popup.js offscreen.html offscreen.js icons
+```
+
+Extract the ZIP into its own folder. Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select the folder containing `manifest.json`. The toolbar action opens the side panel on an enabled chat site. Chrome’s shortcut assignment is visible at `chrome://extensions/shortcuts`.
+
+## Operating limits
+
+- The browser must remain running and the computer awake for continuous execution.
+- The minimum configured gap is 30 seconds. Browser scheduling can delay execution further.
+- Response completion is inferred from page and network signals. Timeouts pause for review; they do not count as successful responses. The retry setting retries confirmed-unsent failures once; uncertain submissions require review.
+- AI website interfaces and selectors can change. Test every platform before advertising compatibility; some currently use generic selector fallbacks.
+- Images formats new prompts you explicitly add as images. Your provider decides whether to generate an image. A chat with an existing draft pauses before insertion.
+- Worker watchdog checks run at a minimum 30-second cadence and can be delayed by Chrome. Background completion confirmation may take longer than the foreground observer.
+- Saved queues are retained locally, with up to 30 archives and 1,000 history entries per tab. Export includes the current tab’s work, shared settings and archives. Import validates the file and asks before replacing work. Imported archives merge with existing ones and retain the newest 30. A prior in-flight prompt becomes a failed item for review.

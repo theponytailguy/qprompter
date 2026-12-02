@@ -6,20 +6,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Qprompter Studio</title>
   <link rel="stylesheet" href="popup.css">
+  <link rel="stylesheet" href="studio.css">
 </head>
 
 <body class="theme-dark">
   <div class="app-container">
-    <header class="studio-header">
-      <div class="brand">
-        <img class="brand-logo" src="icons/icon128.png" alt="Qprompter logo">
-        <div class="brand-meta">
-          <h1>Q<span>prompter</span></h1>
-          <p class="tagline">Queue. Automate. Avoid Headaches</p>
-        </div>
-      </div>
-      <div class="meta-status">
-        <button id="theme-toggle-btn" class="theme-toggle-btn" type="button" title="Switch to Light Mode"
+<header class="studio-header"><div class="brand"><img class="brand-logo" src="icons/icon48.png" alt=""><div class="brand-meta"><h1>QPrompter</h1><p class="tagline">Your AI workflow, in order.</p></div></div><span class="workspace-badge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/></svg>This tab</span><button id="theme-toggle-btn" class="theme-toggle-btn" type="button" title="Switch to Light Mode"
           aria-label="Toggle theme">
           <svg id="theme-toggle-icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2"
             fill="none" aria-hidden="true">
@@ -28,29 +20,16 @@
               d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42">
             </path>
           </svg>
-        </button>
-        <button id="settings-toggle-btn" class="settings-toggle-btn" type="button" title="Open Settings"
-          aria-label="Open settings">
-          <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none"
-            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="3"></circle>
-            <path
-              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z">
-            </path>
-          </svg>
-        </button>
-        <span id="status-display" class="status-indicator idle">IDLE</span>
-      </div>
-    </header>
+        </button></header>
 
     <div id="background-runner-indicator" class="background-runner-indicator idle" hidden>
       <span class="runner-dot" aria-hidden="true"></span>
       <span id="background-runner-text">Idle</span>
     </div>
 
-    <nav class="tab-scroller" aria-label="Popup sections">
+    <nav class="tab-scroller" role="tablist" aria-label="Workspace sections">
       <!-- QUEUE: list icon — represents a stack of ordered prompt items -->
-      <button class="tab-trigger active" type="button" data-tab="queue" aria-controls="pane-queue" aria-selected="true">
+      <button class="tab-trigger active" type="button" id="tab-queue" role="tab" tabindex="0" data-tab="queue" aria-controls="pane-queue" aria-selected="true">
         <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2"
           fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <line x1="8" y1="6" x2="21" y2="6"></line>
@@ -63,17 +42,17 @@
         <span>Queue</span>
       </button>
       <!-- IMAGE: image/photo icon — represents visual/generative image prompts -->
-      <button class="tab-trigger" type="button" data-tab="image" aria-controls="pane-image" aria-selected="false">
+      <button class="tab-trigger" type="button" id="tab-image" role="tab" tabindex="-1" data-tab="image" aria-controls="pane-image" aria-selected="false">
         <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2"
           fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
           <circle cx="8.5" cy="8.5" r="1.5"></circle>
           <polyline points="21 15 16 10 5 21"></polyline>
         </svg>
-        <span>Image</span>
+        <span>Images</span>
       </button>
       <!-- LIBRARY: bookmark icon — represents saved/stored prompt templates -->
-      <button class="tab-trigger" type="button" data-tab="library" aria-controls="pane-library" aria-selected="false">
+      <button class="tab-trigger" type="button" id="tab-library" role="tab" tabindex="-1" data-tab="library" aria-controls="pane-library" aria-selected="false">
         <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2"
           fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
@@ -81,7 +60,7 @@
         <span>Library</span>
       </button>
       <!-- HISTORY: clock icon — represents past/completed prompt runs -->
-      <button class="tab-trigger" type="button" data-tab="history" aria-controls="pane-history" aria-selected="false">
+      <button class="tab-trigger" type="button" id="tab-history" role="tab" tabindex="-1" data-tab="history" aria-controls="pane-history" aria-selected="false">
         <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2"
           fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="10"></circle>
@@ -89,11 +68,22 @@
         </svg>
         <span>History</span>
       </button>
-    </nav>
+    <button id="settings-toggle-btn" class="settings-toggle-btn" type="button" role="tab" tabindex="-1" data-tab="settings" aria-controls="pane-settings" aria-selected="false" title="Open Settings"
+          aria-label="Open settings">
+          <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path
+              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z">
+            </path>
+          </svg>
+        <span>Settings</span></button>
+</nav>
 
     <main class="pane-viewport">
-      <section id="pane-queue" class="tab-pane active scrollable-pane" aria-labelledby="queue-header-txt">
-        <div class="action-dock">
+      <section id="pane-queue" class="tab-pane active scrollable-pane" role="tabpanel" aria-labelledby="tab-queue">
+        <div class="workspace-heading"><span class="heading-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 6h12M8 12h12M8 18h12M3 6h.1M3 12h.1M3 18h.1"/></svg></span><div><h2>Prompt queue</h2><p>One prompt after another. On your terms.</p></div></div>
+<div class="action-dock">
           <button id="btn-start" class="btn queue-control-btn queue-control-start" type="button" data-action="start">
             <span class="queue-action-symbol" aria-hidden="true">&#9654;</span>
             <span class="btn-label">Start</span>
@@ -108,14 +98,12 @@
             <span class="queue-action-symbol" aria-hidden="true">&#9209;</span>
             <span class="btn-label">Stop</span>
           </button>
-          <button id="btn-clear" class="btn btn-ghost" type="button" data-action="clear-queue">
-            <span class="btn-label">Clear</span>
-          </button>
+
         </div>
 
         <div class="prompt-composer">
-          <label class="sr-only" for="inp-new-prompt">New prompt</label>
-          <textarea id="inp-new-prompt" placeholder="Write the next prompt to send automatically..."></textarea>
+          <label class="composer-label" for="inp-new-prompt">NEW PROMPT</label>
+          <textarea id="inp-new-prompt" placeholder="What would you like your AI to work on?"></textarea>
           <div class="composer-toolbar">
             <div class="form-group inline-field">
               <label for="inp-delay-val">Gap</label>
@@ -129,21 +117,21 @@
             <label class="checkbox-group timer-toggle" id="use-default-timer-wrap" for="inp-use-default-timer"
               title="Set a timer in Settings first.">
               <input type="checkbox" id="inp-use-default-timer">
-              <span>Use Default Timer</span>
+              <span>Use saved timer</span>
               <small id="default-timer-hint" class="timer-hint" hidden>Set a timer in Settings first.</small>
             </label>
             <label class="checkbox-group" for="inp-image-mode">
               <input type="checkbox" id="inp-image-mode">
-              <span>Image Mode</span>
+              <span>Image prompt</span>
             </label>
             <button id="btn-append-queue" class="btn btn-accent btn-small" type="button" data-action="add-prompt">
-              <span class="btn-label">Add</span>
+              <span class="btn-label">Add to queue</span>
             </button>
           </div>
         </div>
 
         <div class="quick-import-bar">
-          <span>Import text prompts, one per non-empty line.</span>
+          <span>Have a list? Import one prompt per line.</span>
           <label class="file-label" for="inp-file-import">
             Choose .txt
             <input class="file-input" type="file" id="inp-file-import" accept=".txt">
@@ -159,14 +147,17 @@
             </svg>
           </div>
           <div class="note-content">
-            <div class="note-title">First Prompt Runs Immediately</div>
-            <div class="note-desc">Subsequent prompts execute automatically after their set delay timers.</div>
+            <div class="note-title">Ready when you are</div>
+            <div class="note-desc">Press Start to send the first prompt. The gap applies between prompts.</div>
           </div>
         </div>
 
         <div class="list-head">
           <h2 id="queue-header-txt">Queue (0 Remaining)</h2>
           <div class="list-head-actions">
+<button id="btn-clear" class="btn btn-ghost" type="button" data-action="clear-queue">
+            <span class="btn-label">Clear</span>
+          </button>
             <span id="countdown-timer" class="timer-tag" hidden>Next Prompt: 00s</span>
             <button id="btn-import-txt" class="btn-icon" type="button" data-action="open-import"
               title="Import prompts from .txt file" aria-label="Import prompts">
@@ -180,9 +171,9 @@
         <div id="queue-scrollbox" class="scrollbox-list flex-1" data-list="queue"></div>
       </section>
 
-      <section id="pane-image" class="tab-pane scrollable-pane" aria-labelledby="image-title">
+      <section id="pane-image" class="tab-pane scrollable-pane" role="tabpanel" aria-labelledby="tab-image">
         <div class="pane-headline">
-          <h2 id="image-title">Creative Image Builder</h2>
+          <h2 id="image-title">Image studio</h2>
           <p>Choose a preset, add custom detail, and queue it as an image prompt.</p>
         </div>
 
@@ -204,8 +195,8 @@
               </svg>
             </div>
             <div class="info-content">
-              <div class="info-title">Image Mode Active</div>
-              <div class="info-desc">Opening this tab reformats pending prompts for automatic image generation.</div>
+              <div class="info-title">Image prompts</div>
+              <div class="info-desc">Choose a preset or write a description, then add it to this tab’s queue.</div>
             </div>
           </div>
         </div>
@@ -251,27 +242,58 @@
         </div>
       </section>
 
-      <section id="pane-library" class="tab-pane" aria-labelledby="library-title">
+      <section id="pane-library" class="tab-pane" role="tabpanel" aria-labelledby="tab-library">
+        <div class="library-heading">
+          <h2 id="library-title">Templates</h2>
+          <button id="btn-new-template" class="btn btn-ghost btn-small" type="button">New template</button>
+        </div>
         <div class="search-wrap">
-          <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none"
-            aria-hidden="true">
-            <circle cx="11" cy="11" r="8"></circle>
-            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.35-4.35"></path>
           </svg>
           <label class="sr-only" for="inp-search-lib">Search templates</label>
-          <input type="search" id="inp-search-lib" placeholder="Search templates...">
+          <input type="search" id="inp-search-lib" placeholder="Search a task, topic or tag…">
         </div>
-        <div class="list-head">
-          <h2 id="library-title">Templates</h2>
-          <select id="marketplace-category-filter" class="marketplace-category-filter"
-            aria-label="Filter marketplace category">
+        <div class="library-scopes" role="group" aria-label="Template collection">
+          <button id="library-scope-all" type="button" data-library-scope="all" aria-pressed="true">All templates</button>
+          <button id="library-scope-favorites" type="button" data-library-scope="favorites" aria-pressed="false">Favorites</button>
+          <button id="library-scope-mine" type="button" data-library-scope="mine" aria-pressed="false">My templates</button>
+        </div>
+        <div class="library-filter-row">
+          <label class="sr-only" for="marketplace-category-filter">Template category</label>
+          <select id="marketplace-category-filter" class="marketplace-category-filter" aria-label="Template category">
             <option value="all">All categories</option>
           </select>
+          <button id="btn-reset-library" class="btn-text" type="button" hidden>Clear filters</button>
         </div>
-        <div id="library-scrollbox" class="scrollbox-list" data-list="library"></div>
+        <p id="library-results-count" class="library-results-count" role="status" aria-live="polite"></p>
+        <section id="template-editor" class="template-editor" aria-labelledby="template-editor-title" hidden>
+          <h3 id="template-editor-title">New template</h3>
+          <form id="template-editor-form">
+            <div class="form-group"><label for="template-name">Name</label>
+              <input id="template-name" type="text" maxlength="120" placeholder="e.g. Weekly progress update" required></div>
+            <div class="form-group"><label for="template-category">Category</label>
+              <select id="template-category" required></select></div>
+            <div class="form-group"><label for="template-description">Description <span class="field-optional">(optional)</span></label>
+              <input id="template-description" type="text" placeholder="What does this template help you do?"></div>
+            <div class="form-group"><label for="template-prompt">Prompt</label>
+              <textarea id="template-prompt" rows="7" aria-describedby="template-variable-help" placeholder="Summarize the progress on {project} using these notes.
+
+{notes}" required></textarea>
+              <p id="template-variable-help" class="field-help">Wrap reusable fields in braces, such as {topic} or {notes}.</p></div>
+            <div class="form-group"><label for="template-tags">Tags <span class="field-optional">(optional)</span></label>
+              <input id="template-tags" type="text" placeholder="e.g. planning, weekly, team"></div>
+            <p id="template-editor-error" class="form-error" role="alert"></p>
+            <div class="template-editor-actions">
+              <button id="btn-save-template" class="btn btn-accent btn-small" type="submit"><span class="btn-label">Save template</span></button>
+              <button id="btn-cancel-template" class="btn btn-ghost btn-small" type="button">Cancel</button>
+            </div>
+          </form>
+        </section>
+        <div id="library-scrollbox" class="scrollbox-list" data-list="library" aria-busy="false"></div>
       </section>
 
-      <section id="pane-history" class="tab-pane" aria-labelledby="history-title">
+      <section id="pane-history" class="tab-pane" role="tabpanel" aria-labelledby="tab-history">
         <div class="search-wrap">
           <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none"
             aria-hidden="true">
@@ -290,9 +312,21 @@
         <div id="history-scrollbox" class="scrollbox-list" data-list="history"></div>
       </section>
 
-      <section id="pane-settings" class="tab-pane" aria-labelledby="settings-title">
-        <h2 id="settings-title">App Configuration</h2>
+      <section id="pane-settings" class="tab-pane" role="tabpanel" aria-labelledby="settings-toggle-btn">
+        <h2 id="settings-title">Settings</h2>
         <div class="scrollbox-list flex-1 no-border" data-list="settings">
+          <div class="settings-card">
+            <h3>Saved queues</h3>
+            <p>Restore work from a closed tab or previous browser session into this tab.</p>
+            <select id="saved-queue-select" aria-label="Saved queues">
+              <option value="">Choose a saved queue</option>
+            </select>
+            <button id="btn-restore-saved-queue" class="btn btn-ghost btn-small" type="button">
+              <span class="btn-label">Restore saved queue</span>
+            </button>
+            <button id="btn-delete-saved-queue" class="btn btn-ghost btn-small" type="button" disabled>Delete saved queue</button>
+          </div>
+
           <div class="settings-card">
             <div class="setting-row">
               <div class="setting-desc">
@@ -300,7 +334,7 @@
                 <p>Standard cooldown between queued prompts.</p>
               </div>
               <div class="setting-action setting-delay">
-                <input type="number" id="set-default-delay" min="30" value="30" class="inp-small">
+                <input type="number" id="set-default-delay" aria-label="Default gap in seconds" min="30" value="30" class="inp-small">
                 <span>sec</span>
               </div>
             </div>
@@ -318,8 +352,8 @@
 
             <label class="setting-row" for="set-background">
               <span class="setting-desc">
-                <h3>Run in Background</h3>
-                <p>Keep alarms reliable when the popup is closed.</p>
+                <h3>Protect Background Tabs</h3>
+                <p>Reduce automatic tab discarding while a queue runs.</p>
               </span>
               <span class="toggle-switch">
                 <input type="checkbox" id="set-background" checked>
@@ -376,7 +410,7 @@
             <div class="setting-row block-row">
               <div class="setting-desc">
                 <h3>Backup &amp; Restore</h3>
-                <p>Export or import your extension configurations and prompt queues.</p>
+                <p>Backup files contain readable copies of your prompts, history and settings. Running a queue sends its prompts to the chat provider in this tab.</p>
               </div>
               <div class="backup-actions">
                 <button id="btn-export-backup" class="btn btn-ghost btn-small" type="button">
@@ -395,12 +429,13 @@
 
     <footer class="app-footer">
       <div class="footer-stat" id="task-completion-banner">Queue Total: 0 - 0 Pending</div>
-      <div id="badge-mode-node" class="footer-badge">MV3 Worker Active</div>
+      <span id="status-display" class="status-indicator idle">IDLE</span>
+      <div id="badge-mode-node" class="footer-badge">Tab workspace</div>
     </footer>
   </div>
 
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-  <script src="popup.js"></script>
+  <script type="module" src="popup.js"></script>
 </body>
 
 </html>

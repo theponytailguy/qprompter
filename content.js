@@ -1,5 +1,5 @@
 /**
- * Qprompter — Content Script v1.3.0
+ * QPrompter chat content script
  *
  * Runs inside the AI chat tab.
  * Responsibilities:
@@ -30,7 +30,6 @@ window.__qprompter__ = window.__qprompter__ || {
   isNetworkStreaming: false,
   observerActive: false,
   observerAbort: null,
-  port: null
 };
 
 // ── Guard: prevent duplicate injection ────────────────────────────────────
@@ -38,29 +37,63 @@ if (!window.__qprompter__.injected) {
   window.__qprompter__.injected = true;
   qprompterLog.log('[Qprompter CS] Content script loaded on', window.location.hostname);
 
-  chrome.storage.local.get(['isNetworkStreaming'], (items) => {
-    if (items && typeof items.isNetworkStreaming !== 'undefined') {
-      window.__qprompter__.isNetworkStreaming = !!items.isNetworkStreaming;
-    }
-  });
+  // Network signals are delivered only to this tab, never through global storage.
+  window.__qprompter__.dispatches = new Map();
+  window.__qprompter__.submittedDispatches = new Set();
+  window.__qprompter__.attemptedDispatches = new Set();
+  window.__qprompter__.dispatchReceipts = new Map();
+  window.__qprompter__.navigationEpoch = 0;
+  window.__qprompter__.activeDispatchId = null;
 
-  // Storage listener — fast path for streaming state updates.
-  chrome.storage.onChanged.addListener((changes) => {
-    if (changes.isNetworkStreaming) {
-      window.__qprompter__.isNetworkStreaming = !!changes.isNetworkStreaming.newValue;
-    }
-  });
+  const invalidateConversationReceipts = () => {
+    window.__qprompter__.navigationEpoch++;
+    for (const receipt of window.__qprompter__.dispatchReceipts.values()) receipt.navigationInvalidated = true;
+  };
+  const onNavigationIntent = event => {
+    if (!event.isTrusted || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (event.type === 'click' && event.button !== 0) return;
+    if (event.type === 'keydown' && !['Enter', ' '].includes(event.key)) return;
+    if (window.__qprompter__.composerElement?.contains(event.target)) return;
+    const link = event.target.closest?.('a[href]');
+    if (link && (link.target.toLowerCase() === '_blank' || link.hasAttribute('download'))) return;
+    invalidateConversationReceipts();
+  };
+  document.addEventListener('click', onNavigationIntent, true);
+  document.addEventListener('keydown', onNavigationIntent, true);
+  window.addEventListener('popstate', invalidateConversationReceipts);
 
   // ── Message listener ────────────────────────────────────────────────────
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message.action === 'QP_PING') {
+      sendResponse({ success: true, protocol: 4 });
+      return false;
+    }
     if (message.action === 'SEND_PROMPT_PAYLOAD') {
-      executePromptSubmission(message)
-        .then(result => sendResponse({ success: true, ...(result || {}) }))
-        .catch(err => {
-          qprompterLog.error('[Qprompter CS] Submission error:', err.message);
-          sendResponse({ success: false, error: err.message });
-        });
+      const dispatches = window.__qprompter__.dispatches;
+      if (!dispatches.has(message.dispatchId)) {
+        const submission = executePromptSubmission(message)
+          .then(result => ({ success: true, ...(result || {}) }))
+          .catch(err => {
+            window.__qprompter__.dispatchReceipts.delete(message.dispatchId);
+            return { success: false, error: err.message,
+              submitted: window.__qprompter__.attemptedDispatches.has(message.dispatchId) };
+          });
+        dispatches.set(message.dispatchId, submission);
+        if (dispatches.size > 100) {
+          const oldest = dispatches.keys().next().value;
+          dispatches.delete(oldest);
+          window.__qprompter__.submittedDispatches.delete(oldest);
+          window.__qprompter__.attemptedDispatches.delete(oldest);
+          window.__qprompter__.dispatchReceipts.delete(oldest);
+        }
+      }
+      dispatches.get(message.dispatchId).then(sendResponse);
       return true;
+    }
+    if (message.action === 'CANCEL_PROMPT') {
+      window.__qprompter__.activeDispatchId = null;
+      window.__qprompter__.observerAbort?.abort();
+      sendResponse({ success: true });
     }
     if (message.action === 'UPDATE_NETWORK_STREAM_STATUS') {
       window.__qprompter__.isNetworkStreaming = !!message.isNetworkStreaming;
@@ -72,34 +105,6 @@ if (!window.__qprompter__.injected) {
     if (window.__qprompter__.observerAbort) window.__qprompter__.observerAbort.abort();
   });
 
-  // ── SW Keepalive port connection ─────────────────────────────────────────
-  function connectKeepAlive() {
-    // Guard: if the extension context is invalidated (e.g. SW killed after
-    // MV3 idle), chrome.runtime.id becomes undefined.  Stop retrying silently.
-    if (!chrome.runtime?.id) {
-      qprompterLog.warn('[Qprompter CS] Extension context invalidated — stopping keepalive.');
-      return;
-    }
-    try {
-      window.__qprompter__.port = chrome.runtime.connect({ name: 'qprompter_keepalive' });
-      window.__qprompter__.port.onDisconnect.addListener(() => {
-        window.__qprompter__.port = null;
-        // Only reconnect if context is still valid and the page is visible.
-        if (chrome.runtime?.id && !document.hidden) {
-          setTimeout(connectKeepAlive, 1000);
-        }
-      });
-    } catch (err) {
-      qprompterLog.warn('[Qprompter CS] Keepalive connection failed:', err.message);
-    }
-  }
-  connectKeepAlive();
-
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && !window.__qprompter__.port && chrome.runtime?.id) {
-      connectKeepAlive();
-    }
-  });
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -107,7 +112,20 @@ if (!window.__qprompter__.injected) {
 // ══════════════════════════════════════════════════════════════════════════
 
 async function executePromptSubmission(payload) {
-  qprompterLog.log('[Qprompter CS] Submitting prompt:', payload.text.substring(0, 60) + '…');
+  window.__qprompter__.activeDispatchId = payload.dispatchId;
+  const navigationEpoch = window.__qprompter__.navigationEpoch;
+  const isExpectedTarget = () => {
+    const url = new URL(location.href);
+    const identity = url.origin + (url.pathname.replace(/\/+$/, '') || '/') + (url.hash.startsWith('#/') ? url.hash : '');
+    return window.__qprompter__.activeDispatchId === payload.dispatchId && identity === payload.expectedConversation;
+  };
+  const assertTarget = () => {
+    if (payload.expiresAt && Date.now() >= payload.expiresAt) throw new Error('Submission expired. Review the chat and resume.');
+    if (!isExpectedTarget()) {
+      throw new Error('Submission cancelled because the tab’s conversation changed.');
+    }
+  };
+  assertTarget();
 
   if (payload.autoScroll) {
     window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
@@ -115,23 +133,24 @@ async function executePromptSubmission(payload) {
 
   const host      = window.location.hostname.toLowerCase();
   const selectors = getSelectorsForPlatform(host);
-  let warning = null;
-
-  if (payload.imageMode && isChatGPTPage(host)) {
-    const activated = await activateChatGPTImageMode();
-    if (!activated) warning = 'image_tool_not_found';
-  }
-
   // ── 1. Find input ─────────────────────────────────────────────────────
-  let inputEl = null;
-  for (const sel of selectors.inputs) {
-    inputEl = document.querySelector(sel);
-    if (inputEl) break;
-  }
+  const findInput = () => {
+    for (const selector of selectors.inputs) {
+      const input = [...document.querySelectorAll(selector)].find(el => usableControl(el) && !el.readOnly);
+      if (input) return input;
+    }
+    return null;
+  };
+  const inputEl = findInput();
   if (!inputEl) throw new Error('Prompt input not found on this AI platform.');
+  window.__qprompter__.composerElement = inputEl.closest('form, [data-testid="composer-form"]') || inputEl;
 
   // ── 2. Set text (framework-safe) ──────────────────────────────────────
-  await setInputValue(inputEl, payload.text);
+  const ensureEmpty = () => {
+    assertTarget();
+    if (composerText(inputEl)) throw new Error('There is an unsent draft in the chat. Save or send it before trying again.');
+  };
+  await setInputValue(inputEl, payload.text, ensureEmpty);
 
   // Fire native events to help React/ProseMirror enable the Send button.
   inputEl.dispatchEvent(new Event('input',  { bubbles: true }));
@@ -139,126 +158,141 @@ async function executePromptSubmission(payload) {
 
   // ── 3. Poll for the Send button to become enabled ─────────────────────
   // ChatGPT (and others) enable the button asynchronously after React
-  // detects the input change.  Polling every 100ms for up to 3s is far
-  // more reliable than a static delay.
-  const sendBtn = await pollForSendButton(selectors.buttons, 3000);
-
-  if (!sendBtn) throw new Error('Input found, but Send button is disabled or not found.');
-
-  robustClick(sendBtn);
-  qprompterLog.log('[Qprompter CS] Send button clicked.');
+  // detects the input change. Observe the composer until its control is enabled.
+  const insertedText = inputEl.value ?? inputEl.innerText ?? inputEl.textContent;
+  let draftEdited = false;
+  const onDraftEdit = () => { draftEdited = true; };
+  const ensureOwnedDraft = () => {
+    if (!isExpectedTarget() || !inputEl.isConnected || draftEdited ||
+        (inputEl.value ?? inputEl.innerText ?? inputEl.textContent) !== insertedText) {
+      throw new Error('The chat draft changed before sending. Review it before resuming.');
+    }
+  };
+  inputEl.addEventListener('beforeinput', onDraftEdit);
+  inputEl.addEventListener('input', onDraftEdit);
+  let sendBtn;
+  try {
+    sendBtn = await pollForSendButton(selectors.buttons, inputEl, 3000);
+    if (!sendBtn) throw new Error('Input found, but Send button is disabled or not found.');
+    assertTarget();
+    ensureOwnedDraft();
+    if (composerText(inputEl) !== normalizePrompt(payload.text)) {
+      throw new Error('The chat draft changed before sending. Review it before resuming.');
+    }
+  } catch (error) {
+    // A confirmed-unsent attempt must leave an empty composer for a retry.
+    // Clear only the text this dispatch still owns in its original conversation.
+    try {
+      ensureOwnedDraft();
+      await setInputValue(inputEl, '', ensureOwnedDraft);
+    } catch (_) {}
+    throw error;
+  } finally {
+    inputEl.removeEventListener('beforeinput', onDraftEdit);
+    inputEl.removeEventListener('input', onDraftEdit);
+  }
+  const userSelector = '[data-message-author-role="user"], [data-testid="user-message"], user-query, [data-role="user"]';
+  const priorUser = [...document.querySelectorAll(userSelector)].at(-1);
+  const priorText = normalizePrompt(priorUser?.textContent);
+  const receipt = {
+    userElement: null,
+    expectedConversation: payload.expectedConversation,
+    navigationInvalidated: navigationEpoch !== window.__qprompter__.navigationEpoch
+  };
+  window.__qprompter__.dispatchReceipts.set(payload.dispatchId, receipt);
+  window.__qprompter__.attemptedDispatches.add(payload.dispatchId);
+  sendBtn.click();
+  let composerCleared = false;
+  const accepted = () => {
+    const user = [...document.querySelectorAll(userSelector)].at(-1);
+    const text = normalizePrompt(user?.textContent);
+    const matches = user && (user !== priorUser || text !== priorText) && text === normalizePrompt(payload.text);
+    if (matches) {
+      receipt.userElement = user;
+      receipt.navigationInvalidated ||= navigationEpoch !== window.__qprompter__.navigationEpoch;
+      return true;
+    }
+    const editor = findInput();
+    composerCleared ||= !!editor && !composerText(editor);
+    return false;
+  };
+  if (!await waitForPage(accepted, 4000) && !composerCleared) {
+    throw new Error('Send was clicked, but the chat did not confirm submission. Review the chat before retrying.');
+  }
+  window.__qprompter__.submittedDispatches.add(payload.dispatchId);
 
   // ── 4. Start generation observer if we need to wait for the response ───
-  if (payload.waitResponse) {
-    startGenerationObserver(selectors.stops, selectors.spinner);
+  if (payload.waitResponse && window.__qprompter__.activeDispatchId === payload.dispatchId) {
+    startGenerationObserver(selectors.stops, selectors.spinner, payload);
   }
 
-  return warning ? { warning } : {};
+  return {};
 }
 
-// ══════════════════════════════════════════════════════════════════════════
-// ChatGPT image mode pre-activation  (v1.3 — updated selectors)
-// ══════════════════════════════════════════════════════════════════════════
-
-function isChatGPTPage(host) {
-  return host.includes('chatgpt.com') || host.includes('chat.openai.com');
-}
-
-function isChatGPTImageModeActive() {
-  // ChatGPT signals active image mode via a highlighted/selected state on the
-  // image tool button, OR via a visible "Image" label in the composer area.
-  // We also check data-state and aria-pressed since the exact class rotates.
-  const composer = document.querySelector('form, [data-testid="composer-form"]') || document.body;
-
-  // Check 1: any button inside the composer that looks like an active image tool
-  const btns = Array.from(composer.querySelectorAll('button'));
-  const activeImageBtn = btns.find(btn => {
-    const lbl = (btn.getAttribute('aria-label') || btn.title || '').toLowerCase();
-    const isImageBtn = lbl.includes('image') || lbl.includes('dall');
-    const isActive =
-      btn.getAttribute('aria-pressed') === 'true' ||
-      btn.getAttribute('data-state') === 'active' ||
-      btn.getAttribute('aria-selected') === 'true' ||
-      btn.classList.contains('active');
-    return isImageBtn && isActive;
-  });
-  if (activeImageBtn) return true;
-
-  // Check 2: visible pill/badge text in the composer (fallback)
-  const allSpans = Array.from(composer.querySelectorAll('span, p, div'));
-  return allSpans.some(el => {
-    if (el.closest('[role="menu"], [role="listbox"]')) return false;
-    const t = el.textContent.trim();
-    return (t === 'Image' || t.includes('DALL') || t.includes('Create image')) &&
-           el.offsetWidth > 0;
-  });
-}
-
-async function activateChatGPTImageMode() {
-  // ChatGPT handles DALL-E / image generation natively inside the chat thread.
-  // No manual UI menu interaction is needed anymore.
-  qprompterLog.log('[Qprompter] ChatGPT handles image generation natively in-line. Bypassing pre-activation menu.');
-  return true;
-}
-
-
-function findVisibleButton(selectors) {
-  for (const selector of selectors) {
-    const matches = Array.from(document.querySelectorAll(selector));
-    const button = matches.find(el => el && el.offsetWidth > 0 && el.offsetHeight > 0);
-    if (button) return button;
-  }
-  return null;
+function normalizePrompt(value) { return String(value ?? '').replace(/\s+/g, ' ').trim(); }
+function composerText(el) { return normalizePrompt(el.value ?? el.innerText ?? el.textContent); }
+function usableControl(el) {
+  return el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' &&
+    !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !el.closest('[inert], [aria-hidden="true"]');
 }
 
 /**
- * Poll every 100ms (up to `timeoutMs`) for an enabled, visible Send button.
+ * Wait up to timeoutMs for an enabled, visible Send button in this composer.
  * Returns the button element or null if the timeout expires.
  *
  * ChatGPT enables the Send button asynchronously after React processes the
  * input event — this loop is far more reliable than a fixed `delay()`.
  */
-async function pollForSendButton(buttonSelectors, timeoutMs = 3000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+function pollForSendButton(buttonSelectors, input, timeoutMs = 3000) {
+  const scope = input.closest('form, [data-testid="composer-form"]') || document;
+  const label = el => [el.getAttribute('aria-label'), el.title, el.textContent, el.getAttribute('data-testid')].filter(Boolean).join(' ');
+  const canSend = el => usableControl(el) && !/stop|regenerate|feedback|share|voice|dictat/i.test(label(el));
+  return waitForPage(() => {
     // Try every known selector first.
     for (const sel of buttonSelectors) {
-      const el = document.querySelector(sel);
-      if (el && !el.disabled && el.offsetWidth > 0 && el.offsetHeight > 0) {
-        return el;
-      }
+      if (scope === document && sel === 'button[type="submit"]') continue;
+      const el = [...scope.querySelectorAll(sel)].find(canSend);
+      if (el) return el;
     }
     // Broad fallback: any visible, enabled send/submit button.
-    const allBtns = Array.from(document.querySelectorAll('button, [role="button"]'));
-    const fallback = allBtns.find(btn => {
-      const lbl = (btn.getAttribute('aria-label') || btn.innerText || btn.title || '').toLowerCase();
-      return (lbl.includes('send') || lbl.includes('submit') || lbl.includes('generate')) &&
-             !btn.disabled && btn.offsetWidth > 0 && btn.offsetHeight > 0;
-    });
-    if (fallback) return fallback;
-
-    await delay(100);
-  }
-  return null;
+    const allBtns = Array.from(scope.querySelectorAll('button, [role="button"]'));
+    const fallback = allBtns.find(btn => canSend(btn) && /^(send|submit|generate)(\s+(message|prompt|now))?$/i.test(
+      (btn.getAttribute('aria-label') || btn.title || btn.textContent || '').trim()
+    ));
+    return fallback;
+  }, timeoutMs);
 }
 
-
-function isButtonActive(button) {
-  return button.getAttribute('aria-pressed') === 'true' ||
-         button.getAttribute('aria-selected') === 'true' ||
-         button.classList.contains('active') ||
-         button.classList.contains('selected') ||
-         button.dataset.state === 'active' ||
-         button.getAttribute('data-state') === 'active';
+// Most chats enable Send and clear their composer via DOM changes. React to
+// those changes even when Chrome throttles timers in the background.
+function waitForPage(read, timeoutMs) {
+  const immediate = read();
+  if (immediate) return Promise.resolve(immediate);
+  return new Promise(resolve => {
+    const check = () => { const result = read(); if (result) finish(result); };
+    const observer = new MutationObserver(check);
+    const fallback = setInterval(check, 250);
+    const timeout = setTimeout(() => finish(null), timeoutMs);
+    function finish(result) {
+      observer.disconnect();
+      document.removeEventListener('input', check, true);
+      clearInterval(fallback);
+      clearTimeout(timeout);
+      resolve(result);
+    }
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
+      attributeFilter: ['class', 'style', 'disabled', 'hidden', 'aria-label', 'aria-disabled', 'data-testid'] });
+    document.addEventListener('input', check, true);
+  });
 }
 
 // ══════════════════════════════════════════════════════════════════════════
 // Framework-safe input setter
 // ══════════════════════════════════════════════════════════════════════════
 
-async function setInputValue(el, text) {
+async function setInputValue(el, text, ensureEmpty) {
   el.focus();
-  await delay(60);
+  ensureEmpty();
 
   if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
     // React synthetic onChange requires we use the native property setter,
@@ -278,8 +312,13 @@ async function setInputValue(el, text) {
     // execCommand('insertText') is the ONLY method that triggers ProseMirror's
     // internal transaction dispatch, enabling the Send button.
     el.focus();
-    document.execCommand('selectAll', false, null);
-    const ok = document.execCommand('insertText', false, text);
+    if (!text) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+    }
+    const ok = document.execCommand?.(text ? 'insertText' : 'delete', false, text);
 
     if (!ok) {
       // Fallback for editors that block execCommand (rare).
@@ -301,7 +340,7 @@ async function setInputValue(el, text) {
 // AI response-complete detector
 // ══════════════════════════════════════════════════════════════════════════
 
-function startGenerationObserver(stopSelectors, spinnerSelectors) {
+function startGenerationObserver(stopSelectors, spinnerSelectors, payload) {
   if (window.__qprompter__.observerActive) {
     qprompterLog.warn('[Qprompter Observer] Already active — skipping duplicate start.');
     return;
@@ -328,14 +367,13 @@ function startGenerationObserver(stopSelectors, spinnerSelectors) {
   const BODY_TEXT_INTERVAL = 1_500; // ms between full textContent reads
 
   // Timeouts (in poll ticks at 300 ms each):
-  // — Initial start detection: wait up to 18 s (60 ticks) before giving up.
+  // — Slow generation starts are allowed; the worker also checks the page.
   // — Hard maximum: 10 minutes absolute wall time.
-  const MAX_IDLE_TICKS    = 60;   // 60 × 300ms = 18 s to detect generation start
   const HARD_MAX_MS       = 600_000; // 10 minutes absolute maximum
   const observerStartTime = Date.now();
   let idleTickCount       = 0;
 
-  qprompterLog.log('[Qprompter Observer] Starting — max idle 18s, hard limit 10min.');
+  qprompterLog.log('[Qprompter Observer] Starting — hard limit 10min, with worker fallback.');
 
   // ── Cleanup ─────────────────────────────────────────────────────────────
   function cleanup(reason) {
@@ -348,7 +386,12 @@ function startGenerationObserver(stopSelectors, spinnerSelectors) {
 
   function signalComplete(reason) {
     cleanup(reason);
-    chrome.runtime.sendMessage({ action: 'NOTIFY_GENERATION_COMPLETE' }, () => void chrome.runtime.lastError);
+    const timedOut = reason === 'hard-limit' || reason === 'idle-timeout';
+    chrome.runtime.sendMessage({
+      action: timedOut ? 'CHECK_PROGRESS' : 'NOTIFY_GENERATION_COMPLETE',
+      promptId: payload.promptId, dispatchId: payload.dispatchId,
+      error: timedOut ? 'Response completion could not be confirmed. Review the chat before retrying.' : undefined
+    }, () => void chrome.runtime.lastError);
   }
 
   // ── MutationObserver: track meaningful text changes ─────────────────────
@@ -399,11 +442,11 @@ function startGenerationObserver(stopSelectors, spinnerSelectors) {
   // ── Poll interval ────────────────────────────────────────────────────────
   const pollInterval = setInterval(() => {
     // Abort if page is navigating away.
-    if (signal.aborted) { cleanup('page-hidden'); return; }
+    if (signal.aborted || window.__qprompter__.activeDispatchId !== payload.dispatchId) { cleanup('cancelled'); return; }
 
     // Absolute hard limit — prevents observer from living forever.
     if (Date.now() - observerStartTime > HARD_MAX_MS) {
-      console.warn('[Qprompter Observer] Hard limit (10 min) reached — forcing complete.');
+      console.warn('[Qprompter Observer] Hard limit (10 min) reached — reporting an unconfirmed response.');
       signalComplete('hard-limit');
       return;
     }
@@ -476,13 +519,12 @@ function startGenerationObserver(stopSelectors, spinnerSelectors) {
       } else {
         // ── Not yet generating — count idle ticks ─────────────────────────
         idleTickCount++;
-        if (idleTickCount >= MAX_IDLE_TICKS) {
-          qprompterLog.log('[Qprompter Observer] No generation detected after 18 s — proceeding.');
-          signalComplete('idle-timeout');
-        }
+        // Do not fail after a few page timer ticks. In hidden tabs these
+        // timers are throttled; the worker's durable watchdog also observes output.
       }
     }
   }, 300);
+  signal.addEventListener('abort', () => cleanup('cancelled'), { once: true });
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -535,14 +577,4 @@ function getSelectorsForPlatform(host) {
   }
 
   return r;
-}
-
-function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
-
-function robustClick(element) {
-  if (!element) return;
-  try { element.focus(); } catch (_) {}
-  try { element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window })); } catch (_) {}
-  try { element.click(); } catch (_) {}
-  try { element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window })); } catch (_) {}
 }
