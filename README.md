@@ -1,5 +1,7 @@
 # Qprompter — AI Workflow Automation Studio
 
+<img src="icons/icon128.png" width="96" height="96" alt="QPrompter black-and-white QP logo">
+
 Queue prompts and run them sequentially in an AI chat tab using a Chrome Manifest V3 extension.
 
 ## Tab ownership
@@ -57,7 +59,7 @@ After changing the source, reload Qprompter on the Extensions page and refresh A
 | `prompts-library.js` | 100 bundled templates in 10 categories |
 | `template-library.js` | Search, variables, favorites, personal templates and restore validation |
 | `offscreen.html/js` | Inactive legacy entry points retained for updates |
-| `icons/` | Packaged extension icons |
+| `icons/` | Black-and-white QP logo, 16–512 px icon exports, and 1024 px brand master |
 
 The panel URL includes its owning tab ID. The interface never retargets a queue by querying the newly active tab when Start is pressed. Worker routing checks that message tab IDs agree with the panel URL; content-script messages use the browser-provided sender tab.
 
@@ -99,12 +101,24 @@ The control inventory, provider coverage and remaining live checks are in the [p
 Run these commands from the project root to build the audited version.
 
 ```bash
-mkdir -p dist
-zip -X -FS -r dist/qprompter-1.5.0.zip \
-  manifest.json background.js tab-runner.js tab-state.js backup.js page-probe.js content.js \
-  prompts-library.js template-library.js studio.css sidepanel.html sidepanel.css sidepanel.js \
-  popup.html popup.css popup.js offscreen.html offscreen.js icons
+python3 - <<'PYTHON'
+from pathlib import Path
+from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
+
+runtime = """manifest.json background.js tab-runner.js tab-state.js backup.js
+page-probe.js content.js prompts-library.js template-library.js studio.css
+sidepanel.html sidepanel.css sidepanel.js popup.html popup.css popup.js
+offscreen.html offscreen.js""".split()
+files = [Path(name) for name in runtime] + sorted(Path('icons').glob('*.png'))
+Path('dist').mkdir(exist_ok=True)
+with ZipFile('dist/qprompter-1.5.0.zip', 'w') as archive:
+    for path in files:
+        compression = ZIP_STORED if path.name == 'logo-master.png' else ZIP_DEFLATED
+        archive.write(path, path.as_posix(), compress_type=compression)
+PYTHON
 ```
+
+The package includes the lossless 1024 px logo master and six icon sizes. The master uses uncompressed PNG and ZIP storage to keep the package within the requested 3–4 MB size.
 
 Extract the ZIP into its own folder. Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select the folder containing `manifest.json`. The toolbar action opens the side panel on an enabled chat site. Chrome’s shortcut assignment is visible at `chrome://extensions/shortcuts`.
 
