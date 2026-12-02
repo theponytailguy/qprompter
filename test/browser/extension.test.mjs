@@ -146,7 +146,14 @@ test('a full restart exposes Saved queues and restores work only into the chosen
       await panel.locator('#queue-scrollbox').getByText('Waiting fixture prompt', { exact: true }).waitFor();
       await panel.locator('#queue-scrollbox').getByText(/interrupted.*(?:review|check the conversation)/i).waitFor();
       await panel.getByRole('tab', { name: 'History' }).click();
-      await panel.locator('#history-scrollbox').getByText('Earlier fixture history', { exact: true }).waitFor();
+      await panel.locator('#history-scrollbox .history-item-desc').filter({ hasText: 'Earlier fixture history' }).waitFor();
+      const restored = await chosen.worker.evaluate(async ({ selected, other }) => {
+        const field = id => 'qprompter:tab:' + id + ':history';
+        const data = await chrome.storage.local.get([field(selected), field(other)]);
+        return { chosen: data[field(selected)] || [], other: data[field(other)] || [] };
+      }, { selected: chosen.id, other: other.id });
+      assert.deepEqual(restored.chosen.map(i => [i.id, i.text, i.status]), [['sent', 'Earlier fixture history', 'sent']]);
+      assert.deepEqual(restored.other, []);
       await otherPanel.getByRole('heading', { name: 'Your queue is empty' }).waitFor();
       assert.deepEqual(await turns(chosen.chat).allTextContents(), []);
       assert.deepEqual(await turns(other.chat).allTextContents(), []);
