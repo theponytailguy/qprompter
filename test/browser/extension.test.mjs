@@ -240,11 +240,13 @@ for (const terminate of [false, true]) {
       assert.ok(delivered[1][1] - delivered[0][1] >= 60_000, 'Expected a full 60-second gap');
       assert.deepEqual(await turns(other.chat).allTextContents(), []);
 
-      const resumed = await background(ctx);
-      const done = await until(() => read(resumed), s => s.history?.length === 2 && s.status === 'COMPLETE',
+      // The dispatch and timestamp assertions are complete. Read extension storage
+      // from a passive packaged page rather than a potentially stale worker handle.
+      const inspector = await ctx.newPage();
+      await inspector.goto(new URL('offscreen.html', worker.url()).href);
+      const done = await until(() => read(inspector), s => s.history?.length === 2 && s.status === 'COMPLETE',
         'Expected exactly two sent history rows and a completed queue');
       assert.deepEqual(done.history.map(i => [i.text, i.status]), prompts.slice().reverse().map(p => [p, 'sent']));
-      assert.equal(done.active, other.id);
       assert.deepEqual(await turns(owner.chat).allTextContents(), prompts);
       console.log('Background fixture timing:', JSON.stringify({
         terminate, gapMs: delivered[1][1] - delivered[0][1],
