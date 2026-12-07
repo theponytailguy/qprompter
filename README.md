@@ -267,6 +267,17 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for developme
 
 [Browse issues](https://github.com/theponytailguy/qprompter/issues) · [Review pull requests](https://github.com/theponytailguy/qprompter/pulls) · [Product audit](PRODUCT-AUDIT.md)
 
+## Related repositories
+
+| Repository | Purpose |
+|---|---|
+| [qprompter](https://github.com/theponytailguy/qprompter) | Extension source, packaged ZIP, tests, and product audit. |
+| [qprompter-site](https://github.com/theponytailguy/qprompter-site) | Promotional site with an interactive, simulated queue preview. |
+| [qprompter-page](https://github.com/theponytailguy/qprompter-page) | Separate static landing page with privacy and terms pages. |
+
+Install the extension from this repository. The website repositories contain presentation code rather than the extension runtime.
+
 ## License
 
 QPrompter is open source under the [MIT License](LICENSE). You can use, modify, and redistribute it, including commercially, while retaining the copyright and license notices.
+
